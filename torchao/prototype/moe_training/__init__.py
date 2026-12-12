@@ -8,6 +8,7 @@ from torchao.prototype.moe_training.kernels.moe_routing import (
     moe_route_indices,
     moe_route_rht_and_quantize_mxfp8,
     moe_unpermute_and_combine,
+    tcgen05_rht_outlier_quantize_mxfp8,
 )
 from torchao.prototype.moe_training.mxfp8_grouped_mm import (
     _to_mxfp8_then_scaled_grouped_mm,
@@ -22,4 +23,5 @@ __all__ = [
     "moe_route_indices",
     "moe_route_rht_and_quantize_mxfp8",
     "moe_unpermute_and_combine",
+    "tcgen05_rht_outlier_quantize_mxfp8",
 ]

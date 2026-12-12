@@ -393,6 +393,90 @@ def torch_moe_permute_rht_quantize_mxfp8(
     return q_data, scales
 
 
+def torch_rht_outlier_quantize_mxfp8(
+    x: torch.Tensor,
+    rht_matrix: Optional[torch.Tensor] = None,
+    outliers_per_tile: int = 8,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PyTorch fallback for ``tcgen05_rht_outlier_quantize_mxfp8``.
+
+    Applies 16x16 Hadamard RHT, extracts the top-``outliers_per_tile`` entries by
+    magnitude from each ``(128, 32)`` tile, zeros them in the residual, and
+    quantizes the outlier-free residual to ``1x32`` MXFP8.
+    """
+    _, mode_enum = _normalize_scaling_mode(scaling_mode)
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        raise ValueError(f"x must be 2D bfloat16, got {x.shape} {x.dtype}")
+    M, K = x.shape
+    if M % 128 != 0 or K % 32 != 0:
+        raise ValueError(
+            f"tcgen05_rht_outlier_quantize_mxfp8 requires M % 128 == 0 and K % 32 == 0, got ({M}, {K})"
+        )
+    if not (1 <= outliers_per_tile <= 128):
+        raise ValueError(
+            f"outliers_per_tile must be in [1, 128], got {outliers_per_tile}"
+        )
+
+    rht = get_default_rht_matrix(x.device) if rht_matrix is None else rht_matrix
+    if rht.shape != (16, 16) or rht.dtype != torch.bfloat16:
+        raise ValueError(
+            f"rht_matrix must be (16, 16) bfloat16, got {rht.shape} {rht.dtype}"
+        )
+
+    m_tiles = M // 128
+    k_blocks = K // 32
+    num_tiles = m_tiles * k_blocks
+    padded_scale_cols = ((k_blocks + 3) // 4) * 4
+
+    if num_tiles == 0:
+        q_empty = x.new_empty((M, K), dtype=torch.float8_e4m3fn)
+        s_shape = (M, padded_scale_cols) if blocked_scale_output else (M, k_blocks)
+        s_empty = x.new_zeros(s_shape, dtype=torch.float8_e8m0fnu)
+        ov_empty = x.new_empty((0, outliers_per_tile), dtype=torch.float32)
+        oi_empty = x.new_empty((0, outliers_per_tile), dtype=torch.int32)
+        return q_empty, s_empty, ov_empty, oi_empty
+
+    rotated = (x.reshape(-1, 16).to(torch.float32) @ rht.to(torch.float32)).reshape(
+        M, K
+    )
+
+    # Tile into (m_tiles, 128, k_blocks, 32) -> (num_tiles, 4096)
+    tiled = rotated.view(m_tiles, 128, k_blocks, 32).permute(0, 2, 1, 3).contiguous()
+    flat_tiles = tiled.view(num_tiles, 4096)
+    _, local_top_idx = torch.topk(
+        flat_tiles.abs(), k=outliers_per_tile, dim=-1, largest=True, sorted=True
+    )
+    outlier_vals = torch.gather(flat_tiles, 1, local_top_idx)
+
+    residual_tiles = flat_tiles.clone()
+    residual_tiles.scatter_(1, local_top_idx, 0.0)
+    residual = (
+        residual_tiles.view(m_tiles, k_blocks, 128, 32)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+        .view(M, K)
+    )
+
+    tile_ids = torch.arange(num_tiles, device=x.device, dtype=torch.int32).unsqueeze(1)
+    tile_m = torch.div(tile_ids, k_blocks, rounding_mode="floor")
+    tile_kb = tile_ids % k_blocks
+    local_r = torch.div(local_top_idx.to(torch.int32), 32, rounding_mode="floor")
+    local_c = local_top_idx.to(torch.int32) & 31
+    outlier_idxs = (tile_m * 128 + local_r) * K + (tile_kb * 32 + local_c)
+
+    scales, q_data = to_mx(
+        residual,
+        elem_dtype=torch.float8_e4m3fn,
+        block_size=32,
+        scaling_mode=mode_enum,
+    )
+    if blocked_scale_output:
+        scales = to_blocked(scales).view(M, padded_scale_cols)
+    return q_data, scales, outlier_vals, outlier_idxs
+
+
 # =============================================================================
 # Custom Operators + FakeTensor Registrations for torch.compile(fullgraph=True)
 # =============================================================================
@@ -706,6 +790,63 @@ def _fake_coop_moe_permute_rht_quantize_mxfp8_op(
     return q_data, scales
 
 
+@torch.library.custom_op(
+    "torchao::coop_tcgen05_rht_outlier_quantize_mxfp8", mutates_args=()
+)
+def _coop_tcgen05_rht_outlier_quantize_mxfp8_op(
+    x: torch.Tensor,
+    rht_matrix: torch.Tensor,
+    outliers_per_tile: int = 8,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    dev_idx = (
+        x.device.index if x.device.index is not None else torch.cuda.current_device()
+    )
+    coop_cutlass_utils.raise_if_coop_tcgen05_tmem_unavailable(
+        "coop_tcgen05_rht_outlier_quantize_mxfp8", dev_idx
+    )
+    from torchao.prototype.moe_training.kernels._coop_moe_kernels_impl import (
+        _coop_tcgen05_rht_outlier_quantize_mxfp8_impl,
+    )
+
+    return _coop_tcgen05_rht_outlier_quantize_mxfp8_impl(
+        x,
+        rht_matrix,
+        outliers_per_tile=outliers_per_tile,
+        scaling_mode=scaling_mode,
+        blocked_scale_output=blocked_scale_output,
+    )
+
+
+@_coop_tcgen05_rht_outlier_quantize_mxfp8_op.register_fake
+def _fake_coop_tcgen05_rht_outlier_quantize_mxfp8_op(
+    x: torch.Tensor,
+    rht_matrix: torch.Tensor,
+    outliers_per_tile: int = 8,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        raise ValueError(f"x must be 2D bfloat16, got {x.shape} {x.dtype}")
+    if rht_matrix.shape != (16, 16) or rht_matrix.dtype != torch.bfloat16:
+        raise ValueError(
+            f"rht_matrix must be (16, 16) bfloat16, got {rht_matrix.shape} {rht_matrix.dtype}"
+        )
+    _normalize_scaling_mode(scaling_mode)
+    M, K = x.shape
+    m_tiles = M // 128
+    k_blocks = K // 32
+    num_tiles = m_tiles * k_blocks
+    padded_scale_cols = ((k_blocks + 3) // 4) * 4
+    q_data = x.new_empty((M, K), dtype=torch.float8_e4m3fn)
+    scale_shape = (M, padded_scale_cols) if blocked_scale_output else (M, k_blocks)
+    scales = x.new_empty(scale_shape, dtype=torch.float8_e8m0fnu)
+    outlier_vals = x.new_empty((num_tiles, outliers_per_tile), dtype=torch.float32)
+    outlier_idxs = x.new_empty((num_tiles, outliers_per_tile), dtype=torch.int32)
+    return q_data, scales, outlier_vals, outlier_idxs
+
+
 # =============================================================================
 # Public Guarded Dispatch Entrypoints
 # =============================================================================
@@ -928,6 +1069,68 @@ def moe_permute_rht_quantize_mxfp8(
         blocked_scale_output=blocked_scale_output,
         round_rht_to_bf16=round_rht_to_bf16,
         zero_slack_tail=zero_slack_tail,
+    )
+
+
+def tcgen05_rht_outlier_quantize_mxfp8(
+    x: torch.Tensor,
+    *,
+    rht_matrix: Optional[torch.Tensor] = None,
+    outliers_per_tile: int = 8,
+    scaling_mode: str | ScaleCalculationMode = "rceil",
+    blocked_scale_output: bool = True,
+    kernel_preference: KernelPreference = KernelPreference.AUTO,
+    require_tcgen05_tmem: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``tcgen05`` UMMA + Tensor Memory (``TMEM``) + ``coop.topk_max_pairs``
+    outlier-aware ``16x16`` Random Hadamard Transform and ``1x32`` MXFP8
+    residual quantization on SM 10.x (B200, GB200, B300, GB300, Vera Rubin).
+
+    Falls back to ``torch_rht_outlier_quantize_mxfp8`` when ``KernelPreference.EMULATED``
+    or on non-``tcgen05`` architectures unless ``require_tcgen05_tmem=True``.
+    """
+    mode_str, _ = _normalize_scaling_mode(scaling_mode)
+    rht = get_default_rht_matrix(x.device) if rht_matrix is None else rht_matrix
+    if require_tcgen05_tmem:
+        if x.device.type != "cuda":
+            raise NotImplementedError(
+                f"tcgen05_rht_outlier_quantize_mxfp8 requires a CUDA tensor, got {x.device}"
+            )
+        dev_idx = (
+            x.device.index
+            if x.device.index is not None
+            else torch.cuda.current_device()
+        )
+        coop_cutlass_utils.raise_if_coop_tcgen05_tmem_unavailable(
+            "tcgen05_rht_outlier_quantize_mxfp8", dev_idx
+        )
+        return _coop_tcgen05_rht_outlier_quantize_mxfp8_op(
+            x,
+            rht,
+            outliers_per_tile=outliers_per_tile,
+            scaling_mode=mode_str,
+            blocked_scale_output=blocked_scale_output,
+        )
+
+    use_tcgen05 = (
+        kernel_preference != KernelPreference.EMULATED
+        and x.device.type == "cuda"
+        and coop_cutlass_utils.coop_tcgen05_tmem_kernels_available(x.device.index)
+    )
+    if use_tcgen05:
+        return _coop_tcgen05_rht_outlier_quantize_mxfp8_op(
+            x,
+            rht,
+            outliers_per_tile=outliers_per_tile,
+            scaling_mode=mode_str,
+            blocked_scale_output=blocked_scale_output,
+        )
+    return torch_rht_outlier_quantize_mxfp8(
+        x,
+        rht_matrix=rht,
+        outliers_per_tile=outliers_per_tile,
+        scaling_mode=mode_str,
+        blocked_scale_output=blocked_scale_output,
     )
 
 
@@ -1586,10 +1789,12 @@ __all__ = [
     "moe_route_rht_and_quantize_mxfp8",
     "moe_unpermute_and_combine",
     "moe_unpermute_combine",
+    "tcgen05_rht_outlier_quantize_mxfp8",
     "torch_moe_permute_pad",
     "torch_moe_permute_quantize_mxfp8",
     "torch_moe_permute_rht_quantize_mxfp8",
     "torch_moe_route_indices",
     "torch_moe_unpermute_combine",
     "torch_moe_unpermute_combine_scores_bwd",
+    "torch_rht_outlier_quantize_mxfp8",
 ]

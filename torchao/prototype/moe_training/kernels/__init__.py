@@ -58,3 +58,6 @@ from torchao.prototype.moe_training.kernels.moe_routing import (
 from torchao.prototype.moe_training.kernels.moe_routing import (
     moe_unpermute_combine as moe_unpermute_combine,
 )
+from torchao.prototype.moe_training.kernels.moe_routing import (
+    tcgen05_rht_outlier_quantize_mxfp8 as tcgen05_rht_outlier_quantize_mxfp8,
+)

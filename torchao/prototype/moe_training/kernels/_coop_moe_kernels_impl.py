@@ -2578,3 +2578,387 @@ def _coop_moe_permute_rht_quantize_mxfp8_impl(
     else:
         scales_out = out_s_u8.view(torch.float8_e8m0fnu)
     return out_q, scales_out
+
+
+# =============================================================================
+# 6. Datacenter Blackwell / Rubin (SM 10.x) tcgen05 UMMA + TMEM +
+#    coop.topk_max_pairs Outlier-Aware 16x16 Hadamard RHT + MXFP8 Quantize
+# =============================================================================
+
+
+@functools.cache
+def _compile_tcgen05_rht_outlier_quantize_mxfp8_kernel(
+    device_index: int,
+    outliers_per_tile: int,
+    use_rceil: bool,
+    blocked_scale_output: bool,
+):
+    compile_opts = _get_compile_opts(device_index, require_tcgen05=True)
+    _M = 128
+    _N = 16
+    _K = 16
+    _TILE_COLS = 32
+    _TILE_ITEMS = _M * _TILE_COLS  # 4096 elements per CTA (128 rows x 32 cols)
+    K_OUTLIERS = outliers_per_tile
+
+    @cute.struct
+    class Tcgen05OutlierShared:
+        barrier: Int64
+        tmem_address: Int32
+        outlier_slot: cute.struct.Align[cute.struct.MemRange[Uint8, _TILE_ITEMS], 16]
+
+    @cute.kernel
+    def _kernel(
+        x_mk: cute.Tensor,
+        rht_bt: cute.Tensor,  # (16, 16) bf16 = R^T
+        out_q: cute.Tensor,
+        out_s: cute.Tensor,
+        outlier_vals: cute.Tensor,  # (num_tiles, K_OUTLIERS) fp32
+        outlier_idxs: cute.Tensor,  # (num_tiles, K_OUTLIERS) i32
+        K: Int32,
+        k_blocks: Int32,
+        mma: cute.TiledMma,
+        a_layout: cute.ComposedLayout,
+        b_layout: cute.ComposedLayout,
+        blocked_scale_layout: cute.Layout,
+    ):
+        thread, _, _ = cute.arch.thread_idx()
+        bidx, bidy, _ = cute.arch.block_idx()
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+        block = coop.this_block()
+        scratch = coop.TempStorage()
+        smem = cutlass.memory.SmemAllocator()
+        storage = smem.allocate(Tcgen05OutlierShared)
+        s_slot = storage.outlier_slot.get_tensor(cute.make_layout(_TILE_ITEMS))
+
+        a = smem.allocate_tensor(cutlass.BFloat16, a_layout.outer, 128, a_layout.inner)
+        b = smem.allocate_tensor(cutlass.BFloat16, b_layout.outer, 128, b_layout.inner)
+        a_coords = mma.get_slice(0).partition_A(cute.make_identity_tensor((_M, _K)))
+        b_coords = mma.get_slice(0).partition_B(cute.make_identity_tensor((_N, _K)))
+        a_fragment = mma.make_fragment_A(a)
+        b_fragment = mma.make_fragment_B(b)
+        accumulator = mma.make_fragment_C(mma.partition_shape_C((_M, _N)))
+
+        tmem = cutlass.memory.TmemAllocator(
+            storage.tmem_address.ptr,
+            barrier_for_retrieve=pipeline.NamedBarrier(1, _M),
+        )
+        tmem.allocate(32)
+        if warp_idx == 0:
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_init(storage.barrier.ptr, 1)
+        cute.arch.mbarrier_init_fence()
+        tmem.wait_for_alloc()
+        pointer = tmem.retrieve_ptr(cutlass.Float32)
+        accumulator = cute.make_tensor(pointer, accumulator.layout)
+        tmem.relinquish_alloc_permit()
+
+        load_copy = tcgen05.make_tmem_copy(
+            cute.make_copy_atom(
+                tcgen05.Ld32x32bOp(tcgen05.Repetition.x16), cutlass.Float32
+            ),
+            accumulator[(None, None), 0, 0],
+        )
+        source = load_copy.get_slice(thread).partition_S(
+            accumulator[(None, None), 0, 0]
+        )
+        c_coords_all = mma.get_slice(0).partition_C(cute.make_identity_tensor((_M, _N)))
+        reg_coords = load_copy.get_slice(thread).partition_D(
+            c_coords_all[(None, None), 0, 0]
+        )
+        registers = cute.make_rmem_tensor(reg_coords.shape, cutlass.Float32)
+
+        # Load 16x16 BF16 RHT^T into UMMA SMEM operand B once and clear outlier_slot.
+        for idx in cutlass.range_constexpr((_N * _K) // _M):
+            off = Int32(thread) + Int32(idx * _M)
+            col_b, k_b = b_coords[off]
+            b[off] = rht_bt[col_b, k_b]
+        for item in cutlass.range_constexpr(_TILE_COLS):
+            s_slot[Int32(thread) * Int32(_TILE_COLS) + Int32(item)] = Uint8(0)
+
+        m_base = Int32(bidy) * Int32(_M)
+        k_base = Int32(bidx) * Int32(_TILE_COLS)
+        tile_id = Int32(bidy) * k_blocks + Int32(bidx)
+
+        vals32 = cute.make_rmem_tensor((_TILE_COLS,), cutlass.Float32)
+        coords32 = cute.make_rmem_tensor((_TILE_COLS,), Int32)
+        phase = Int32(0)
+
+        # Execute two 128x16x16 tcgen05 Hadamard UMMAs into TMEM -> 32 registers/thread.
+        for half in cutlass.range_constexpr(2):
+            half_col_off = Int32(half * _N)
+            for idx in cutlass.range_constexpr((_M * _K) // _M):
+                off = Int32(thread) + Int32(idx * _M)
+                r_a, k_a = a_coords[off]
+                a[off] = x_mk[
+                    cutlass.Int64(m_base + Int32(r_a)),
+                    cutlass.Int64(k_base + half_col_off + Int32(k_a)),
+                ]
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_threads()
+
+            if warp_idx == 0:
+                mma.set(tcgen05.Field.ACCUMULATE, False)
+                cute.gemm(
+                    mma,
+                    accumulator,
+                    a_fragment[None, None, None, 0],
+                    b_fragment[None, None, None, 0],
+                    accumulator,
+                )
+                with cute.arch.elect_one():
+                    tcgen05.commit(storage.barrier.ptr)
+            cute.arch.mbarrier_wait(storage.barrier.ptr, phase)
+            phase = phase ^ Int32(1)
+
+            cute.copy(load_copy, source, registers)
+            flat_regs = cute.group_modes(registers, 0, cute.rank(registers))
+            flat_rc = cute.group_modes(reg_coords, 0, cute.rank(reg_coords))
+            for item in cutlass.range_constexpr(_N):
+                rc = flat_rc[item]
+                vals32[half * _N + item] = flat_regs[item]
+                coords32[half * _N + item] = (
+                    Int32(rc[0]) * Int32(_TILE_COLS) + half_col_off + Int32(rc[1])
+                )
+            cute.arch.fence_view_async_tmem_load()
+            cute.arch.sync_threads()
+
+        # Extract top-K outlier (|val|, coord) pairs directly from TMEM-loaded registers.
+        vals_td = coop.ThreadData.from_register_tensor(vals32)
+        coords_td = coop.ThreadData.from_register_tensor(coords32)
+        abs_td = coop.ThreadData.from_fn(
+            _TILE_COLS, lambda i: cute.absf(vals_td[i]), dtype=cutlass.Float32
+        )
+        _, sel_coords_td = coop.topk_max_pairs(
+            block, abs_td, coords_td, k=K_OUTLIERS, temp_storage=scratch
+        )
+
+        for item in cutlass.range_constexpr(_TILE_COLS):
+            rank_pos = Int32(thread) * Int32(_TILE_COLS) + Int32(item)
+            if rank_pos < Int32(K_OUTLIERS):
+                s_slot[sel_coords_td[item]] = Uint8(rank_pos + Int32(1))
+        cute.arch.sync_threads()
+
+        # Emit sparse exact FP32 outliers and zero them out of the MXFP8 residual.
+        amax_bits = Uint32(0)
+        for item in cutlass.range_constexpr(_TILE_COLS):
+            c = coords32[item]
+            slot = Int32(s_slot[c])
+            v = vals32[item]
+            if slot > Int32(0):
+                local_r = c >> Int32(5)
+                local_c = c & Int32(31)
+                g_flat = (m_base + local_r) * K + (k_base + local_c)
+                outlier_vals[cutlass.Int64(tile_id), cutlass.Int64(slot - Int32(1))] = v
+                outlier_idxs[cutlass.Int64(tile_id), cutlass.Int64(slot - Int32(1))] = (
+                    g_flat
+                )
+                v = cutlass.Float32(0.0)
+                vals32[item] = v
+            v_bits = _bitcast_scalar(cute.absf(v), Uint32)
+            amax_bits = cutlass.select_(v_bits > amax_bits, v_bits, amax_bits)
+
+        scale_u8, rcp_f32 = _compute_mxfp8_scale_and_rcp(amax_bits, use_rceil)
+
+        for item in cutlass.range_constexpr(_TILE_COLS):
+            c = coords32[item]
+            local_r = c >> Int32(5)
+            local_c = c & Int32(31)
+            q_val = cutlass.Float8E4M3FN(vals32[item] * rcp_f32)
+            out_q[cutlass.Int64(m_base + local_r), cutlass.Int64(k_base + local_c)] = (
+                q_val
+            )
+
+        row_owned = coords32[0] >> Int32(5)
+        g_row = m_base + row_owned
+        if cutlass.const_expr(blocked_scale_output):
+            scales_b = cute.make_tensor(out_s.iterator, blocked_scale_layout)
+            scales_b[cutlass.Int64(g_row), cutlass.Int64(bidx)] = scale_u8
+        else:
+            out_s[cutlass.Int64(g_row), cutlass.Int64(bidx)] = scale_u8
+
+        tmem.free(pointer)
+
+    @cute.jit
+    def _launch(
+        x_mk: cute.Tensor,
+        rht_bt: cute.Tensor,
+        out_q: cute.Tensor,
+        out_s: cute.Tensor,
+        outlier_vals: cute.Tensor,
+        outlier_idxs: cute.Tensor,
+        M: Int32,
+        K: Int32,
+        k_blocks: Int32,
+        padded_scale_cols: Int32,
+        m_tiles: Int32,
+        stream: cuda.CUstream,
+    ):
+        mma = cute.make_tiled_mma(
+            tcgen05.MmaF16BF16Op(
+                cutlass.BFloat16,
+                cutlass.Float32,
+                (_M, _N, _K),
+                tcgen05.CtaGroup.ONE,
+                tcgen05.OperandSource.SMEM,
+                OperandMajorMode.K,
+                OperandMajorMode.K,
+            )
+        )
+        a_layout = sm100_utils.make_smem_layout_a(
+            mma, (_M, _N, _K), cutlass.BFloat16, 1
+        )
+        b_layout = sm100_utils.make_smem_layout_b(
+            mma, (_M, _N, _K), cutlass.BFloat16, 1
+        )
+        blocked_scale_layout = cute.make_layout((1,))
+        if cutlass.const_expr(blocked_scale_output):
+            m_block_tiles = cutlass.Int64(M >> Int32(7))
+            k_block_tiles = cutlass.Int64(padded_scale_cols >> Int32(2))
+            psc_i64 = cutlass.Int64(padded_scale_cols)
+            blocked_scale_layout = cute.make_layout(
+                ((32, 4, m_block_tiles), (4, k_block_tiles)),
+                stride=(
+                    (16, 4, cutlass.Int64(128) * psc_i64),
+                    (1, cutlass.Int64(512)),
+                ),
+            )
+        _kernel(
+            x_mk,
+            rht_bt,
+            out_q,
+            out_s,
+            outlier_vals,
+            outlier_idxs,
+            K,
+            k_blocks,
+            mma,
+            a_layout,
+            b_layout,
+            blocked_scale_layout,
+        ).launch(grid=(k_blocks, m_tiles, 1), block=(_M, 1, 1), stream=stream)
+
+    sym_m = cute.sym_int(divisibility=128)
+    sym_k = cute.sym_int(divisibility=32)
+    sym_kb = cute.sym_int()
+    sym_nt = cute.sym_int()
+    fake_x = make_fake_tensor(cutlass.BFloat16, (sym_m, sym_k), stride=(sym_k, 1))
+    fake_rht = make_fake_tensor(cutlass.BFloat16, (16, 16), stride=(16, 1))
+    fake_q = make_fake_tensor(cutlass.Float8E4M3FN, (sym_m, sym_k), stride=(sym_k, 1))
+    if blocked_scale_output:
+        fake_s = make_fake_tensor(Uint8, (cute.sym_int(),), stride=(1,))
+    else:
+        fake_s = make_fake_tensor(Uint8, (sym_m, sym_kb), stride=(sym_kb, 1))
+    fake_ov = make_fake_tensor(
+        cutlass.Float32, (sym_nt, K_OUTLIERS), stride=(K_OUTLIERS, 1)
+    )
+    fake_oi = make_fake_tensor(Int32, (sym_nt, K_OUTLIERS), stride=(K_OUTLIERS, 1))
+
+    return cute.compile(
+        _launch,
+        fake_x,
+        fake_rht,
+        fake_q,
+        fake_s,
+        fake_ov,
+        fake_oi,
+        Int32(128),
+        Int32(32),
+        Int32(1),
+        Int32(4),
+        Int32(1),
+        make_fake_stream(),
+        options=compile_opts,
+    )
+
+
+def _coop_tcgen05_rht_outlier_quantize_mxfp8_impl(
+    x: torch.Tensor,
+    rht_matrix: torch.Tensor,
+    outliers_per_tile: int = 8,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        raise ValueError(f"x must be 2D bfloat16, got {x.shape} {x.dtype}")
+    M, K = x.shape
+    if M % 128 != 0 or K % 32 != 0:
+        raise ValueError(
+            f"tcgen05_rht_outlier_quantize_mxfp8 requires M % 128 == 0 and K % 32 == 0, got ({M}, {K})"
+        )
+    if not (1 <= outliers_per_tile <= 128):
+        raise ValueError(
+            f"outliers_per_tile must be in [1, 128], got {outliers_per_tile}"
+        )
+    if rht_matrix.shape != (16, 16) or rht_matrix.dtype != torch.bfloat16:
+        raise ValueError(
+            f"rht_matrix must be (16, 16) bfloat16, got {rht_matrix.shape} {rht_matrix.dtype}"
+        )
+    mode = scaling_mode.lower()
+    if mode not in ("rceil", "floor"):
+        raise ValueError(
+            f"scaling_mode must be 'rceil' or 'floor', got {scaling_mode!r}"
+        )
+
+    k_blocks = K // 32
+    m_tiles = M // 128
+    num_tiles = m_tiles * k_blocks
+    padded_scale_cols = ceil_div(k_blocks, 4) * 4
+
+    out_q = torch.empty((M, K), device=x.device, dtype=torch.float8_e4m3fn)
+    if blocked_scale_output:
+        if padded_scale_cols > k_blocks:
+            out_s_u8 = torch.zeros(
+                (M * padded_scale_cols,), device=x.device, dtype=torch.uint8
+            )
+        else:
+            out_s_u8 = torch.empty(
+                (M * padded_scale_cols,), device=x.device, dtype=torch.uint8
+            )
+    else:
+        out_s_u8 = torch.empty((M, k_blocks), device=x.device, dtype=torch.uint8)
+
+    outlier_vals = torch.empty(
+        (num_tiles, outliers_per_tile), device=x.device, dtype=torch.float32
+    )
+    outlier_idxs = torch.empty(
+        (num_tiles, outliers_per_tile), device=x.device, dtype=torch.int32
+    )
+    if num_tiles == 0:
+        scales_out = (
+            out_s_u8.view(torch.float8_e8m0fnu).view(M, padded_scale_cols)
+            if blocked_scale_output
+            else out_s_u8.view(torch.float8_e8m0fnu)
+        )
+        return out_q, scales_out, outlier_vals, outlier_idxs
+
+    dev_idx = (
+        x.device.index if x.device.index is not None else torch.cuda.current_device()
+    )
+    fn = _compile_tcgen05_rht_outlier_quantize_mxfp8_kernel(
+        dev_idx,
+        int(outliers_per_tile),
+        mode == "rceil",
+        blocked_scale_output,
+    )
+    stream = cuda.CUstream(int(torch.cuda.current_stream(x.device).cuda_stream))
+    fn(
+        x.contiguous(),
+        rht_matrix.t().contiguous(),
+        out_q,
+        out_s_u8,
+        outlier_vals,
+        outlier_idxs,
+        int(M),
+        int(K),
+        int(k_blocks),
+        int(padded_scale_cols),
+        int(m_tiles),
+        stream,
+    )
+    if blocked_scale_output:
+        scales_out = out_s_u8.view(torch.float8_e8m0fnu).view(M, padded_scale_cols)
+    else:
+        scales_out = out_s_u8.view(torch.float8_e8m0fnu)
+    return out_q, scales_out, outlier_vals, outlier_idxs

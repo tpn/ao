@@ -17,6 +17,7 @@ from torchao.prototype.moe_training.kernels import coop_cutlass_utils
 from torchao.prototype.moe_training.kernels.coop_cutlass_utils import (
     coop_cutlass_kernels_available,
     coop_cutlass_unavailable_reason,
+    coop_tcgen05_tmem_kernels_available,
     resolve_coop_target_arch,
 )
 from torchao.prototype.moe_training.kernels.moe_routing import (
@@ -29,9 +30,11 @@ from torchao.prototype.moe_training.kernels.moe_routing import (
     moe_route_indices,
     moe_route_rht_and_quantize_mxfp8,
     moe_unpermute_and_combine,
+    tcgen05_rht_outlier_quantize_mxfp8,
     torch_moe_permute_quantize_mxfp8,
     torch_moe_permute_rht_quantize_mxfp8,
     torch_moe_route_indices,
+    torch_rht_outlier_quantize_mxfp8,
 )
 from torchao.prototype.moe_training.mxfp8_grouped_mm import (
     _sm100_kernels_available,
@@ -903,3 +906,75 @@ def test_coop_010_histogram_fallback_sentinel_safety_and_rht_device_check(monkey
             padded_group_end_offsets=pe_ok,
             require_coop_cutlass=True,
         )
+
+
+def test_tcgen05_rht_outlier_quantize_mxfp8_and_fake_tensor():
+    """Validate ``tcgen05`` UMMA + ``TMEM`` + ``coop.topk_max_pairs`` outlier-aware
+    Hadamard RHT + MXFP8 quantization (live on SM 10.x; FakeTensor + fallback on SM 12.x/8.x).
+    """
+    with FakeTensorMode():
+        fx = torch.empty(256, 128, device="cuda", dtype=torch.bfloat16)
+        frht = torch.empty(16, 16, device="cuda", dtype=torch.bfloat16)
+        fq, fs, fov, foi = (
+            torch.ops.torchao.coop_tcgen05_rht_outlier_quantize_mxfp8.default(
+                fx, frht, 8, "rceil", True
+            )
+        )
+        assert fq.shape == (256, 128) and fq.dtype == torch.float8_e4m3fn
+        assert fs.shape == (256, 4) and fs.dtype == torch.float8_e8m0fnu
+        assert fov.shape == (8, 8) and fov.dtype == torch.float32
+        assert foi.shape == (8, 8) and foi.dtype == torch.int32
+
+    torch.manual_seed(2027)
+    M, K, k_out = 256, 128, 8
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    # Inject distinct massive outliers so top-k selection is tie-free and boosts residual SQNR
+    rht = get_default_rht_matrix("cuda")
+    y_rot = (x.reshape(-1, 16).float() @ rht.float()).reshape(M, K)
+    # Construct x whose rotated form has unambiguous per-tile outliers
+    for tm in range(M // 128):
+        for tk in range(K // 32):
+            for j in range(k_out):
+                y_rot[tm * 128 + j * 7, tk * 32 + (j * 3) % 32] = float(
+                    (50.0 + 5.0 * j) * (1 if j % 2 == 0 else -1)
+                )
+    x = (y_rot.reshape(-1, 16) @ rht.float().t()).reshape(M, K).to(torch.bfloat16)
+
+    q_ref, s_ref, ov_ref, oi_ref = torch_rht_outlier_quantize_mxfp8(
+        x, rht_matrix=rht, outliers_per_tile=k_out, blocked_scale_output=True
+    )
+
+    if coop_tcgen05_tmem_kernels_available():
+        q_tc, s_tc, ov_tc, oi_tc = tcgen05_rht_outlier_quantize_mxfp8(
+            x,
+            rht_matrix=rht,
+            outliers_per_tile=k_out,
+            blocked_scale_output=True,
+            require_tcgen05_tmem=True,
+        )
+        assert torch.equal(q_tc.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s_tc.view(torch.uint8), s_ref.view(torch.uint8))
+        # coop.topk_max_pairs returns unsorted top-k pairs; sort per tile by index to compare
+        order_tc = torch.argsort(oi_tc, dim=-1)
+        order_ref = torch.argsort(oi_ref, dim=-1)
+        assert torch.equal(
+            torch.gather(oi_tc, 1, order_tc), torch.gather(oi_ref, 1, order_ref)
+        )
+        torch.testing.assert_close(
+            torch.gather(ov_tc, 1, order_tc),
+            torch.gather(ov_ref, 1, order_ref),
+            rtol=0,
+            atol=0,
+        )
+    else:
+        with pytest.raises(NotImplementedError, match="tcgen05"):
+            tcgen05_rht_outlier_quantize_mxfp8(
+                x, outliers_per_tile=k_out, require_tcgen05_tmem=True
+            )
+        q_auto, s_auto, ov_auto, oi_auto = tcgen05_rht_outlier_quantize_mxfp8(
+            x, rht_matrix=rht, outliers_per_tile=k_out, blocked_scale_output=True
+        )
+        assert torch.equal(q_auto.view(torch.uint8), q_ref.view(torch.uint8))
+        assert torch.equal(s_auto.view(torch.uint8), s_ref.view(torch.uint8))
+        assert torch.equal(oi_auto, oi_ref)
+        torch.testing.assert_close(ov_auto, ov_ref, rtol=0, atol=0)

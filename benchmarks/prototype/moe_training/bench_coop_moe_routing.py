@@ -35,6 +35,8 @@ from torchao.prototype.moe_training.kernels.moe_routing import (
     moe_route_rht_and_quantize_mxfp8,
     moe_unpermute_and_combine,
     moe_unpermute_combine,
+    tcgen05_rht_outlier_quantize_mxfp8,
+    torch_rht_outlier_quantize_mxfp8,
 )
 from torchao.prototype.moe_training.kernels.mxfp8.quant import (
     mxfp8_quantize_2d_1x32_cutedsl,
@@ -1004,6 +1006,124 @@ def run_tensor_core_rht_moe_benchmarks(shapes: list[MoEShape]) -> None:
     )
 
 
+def _bench_one_tcgen05_outlier_shape(M: int, K: int, outliers_per_tile: int) -> list:
+    torch.manual_seed(29)
+    rht_mat = get_default_rht_matrix("cuda")
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    # Inject realistic heavy-tailed sparse outliers (~0.2% of activations at 64x std)
+    y_tmp = (x.reshape(-1, 16).float() @ rht_mat.float()).reshape(M, K)
+    num_spikes = max(1, (M // 128) * (K // 32) * (outliers_per_tile // 2))
+    spike_rows = torch.randint(0, M, (num_spikes,), device="cuda")
+    spike_cols = torch.randint(0, K, (num_spikes,), device="cuda")
+    y_tmp[spike_rows, spike_cols] *= 64.0
+    x = (y_tmp.reshape(-1, 16) @ rht_mat.float().t()).reshape(M, K).to(torch.bfloat16)
+    del y_tmp
+
+    # Measure SQNR improvement of outlier-aware MXFP8 vs plain RHT+MXFP8
+    with torch.no_grad():
+        exact_rot = (x.reshape(-1, 16).float() @ rht_mat.float()).reshape(M, K)
+        plain_s, plain_q = to_mx(
+            exact_rot,
+            elem_dtype=torch.float8_e4m3fn,
+            block_size=32,
+            scaling_mode=ScaleCalculationMode.RCEIL,
+        )
+        plain_deq = MXTensor.from_qdata_and_scales(
+            plain_q, plain_s, orig_dtype=torch.float32, block_size=32
+        ).dequantize(torch.float32)
+        plain_sqnr = float(compute_error(exact_rot, plain_deq).item())
+
+        q_tc, s_tc, ov_tc, oi_tc = tcgen05_rht_outlier_quantize_mxfp8(
+            x,
+            rht_matrix=rht_mat,
+            outliers_per_tile=outliers_per_tile,
+            blocked_scale_output=False,
+            require_tcgen05_tmem=True,
+        )
+        recon = MXTensor.from_qdata_and_scales(
+            q_tc, s_tc, orig_dtype=torch.float32, block_size=32
+        ).dequantize(torch.float32)
+        recon.view(-1).scatter_add_(
+            0, oi_tc.reshape(-1).to(torch.int64), ov_tc.reshape(-1)
+        )
+        outlier_sqnr = float(compute_error(exact_rot, recon).item())
+        del exact_rot, plain_s, plain_q, plain_deq, q_tc, s_tc, ov_tc, oi_tc, recon
+
+    tcgen05_us = _bench_us(
+        lambda: tcgen05_rht_outlier_quantize_mxfp8(
+            x,
+            rht_matrix=rht_mat,
+            outliers_per_tile=outliers_per_tile,
+            blocked_scale_output=True,
+            require_tcgen05_tmem=True,
+        )
+    )
+    unfused_us = _bench_us(
+        lambda: torch_rht_outlier_quantize_mxfp8(
+            x,
+            rht_matrix=rht_mat,
+            outliers_per_tile=outliers_per_tile,
+            blocked_scale_output=True,
+        )
+    )
+
+    num_tiles = (M // 128) * (K // 32)
+    logical_bytes = (
+        M * K * 2 + M * K * 1 + M * (K // 32) * 1 + num_tiles * outliers_per_tile * 8
+    )
+    tcgen05_gbps = (logical_bytes / (tcgen05_us * 1e-6)) / 1e9
+    unfused_gbps = (logical_bytes / (unfused_us * 1e-6)) / 1e9
+
+    return [
+        f"({M}, {K}) k={outliers_per_tile}",
+        f"{unfused_us:.1f}",
+        f"{tcgen05_us:.1f}",
+        f"{unfused_us / tcgen05_us:.2f}x",
+        f"{unfused_gbps:.0f} -> {tcgen05_gbps:.0f}",
+        f"{plain_sqnr:.1f} -> {outlier_sqnr:.1f} dB (+{outlier_sqnr - plain_sqnr:.1f} dB)",
+    ]
+
+
+def run_tcgen05_tmem_outlier_benchmarks() -> None:
+    if not coop_tcgen05_tmem_kernels_available():
+        cap = torch.cuda.get_device_capability()
+        print(
+            f"\n=== 6. Tensor Core Fusion B: tcgen05 UMMA + TMEM + coop.topk_max_pairs skipped on SM{cap[0]}{cap[1]} (requires SM 10.x TMEM) ==="
+        )
+        return
+
+    arch = resolve_coop_target_arch(require_tcgen05=True)
+    print(
+        f"\n=== 6. Tensor Core Fusion B: tcgen05 UMMA + TMEM + coop.topk_max_pairs Outlier-Aware RHT + MXFP8 (target={arch}) ==="
+    )
+    tile_shapes = [
+        (1024, 4096, 8),
+        (4096, 4096, 8),
+        (4096, 7168, 8),
+        (8192, 7168, 16),
+    ]
+    rows = []
+    for M, K, k_out in tile_shapes:
+        torch.cuda.empty_cache()
+        rows.append(_bench_one_tcgen05_outlier_shape(M, K, k_out))
+        torch.cuda.empty_cache()
+
+    print(
+        tabulate(
+            rows,
+            headers=[
+                "Matrix Shape & Tile Top-K",
+                "Unfused PyTorch+TopK+MX (us)",
+                "tcgen05+TMEM+coop.topk (us)",
+                "Speedup",
+                "Logical BW GB/s (Base -> Fused)",
+                "Outlier SQNR (Plain MXFP8 -> TMEM+TopK)",
+            ],
+            tablefmt="github",
+        )
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Benchmark cuda.coop.cutlass fused MoE routing, MXFP8 quantization, and Tensor Core fusions in torchao"
@@ -1046,6 +1166,7 @@ def main() -> None:
             run_end_to_end_moe_layer_benchmarks()
 
     run_tensor_core_rht_moe_benchmarks(shapes)
+    run_tcgen05_tmem_outlier_benchmarks()
 
 
 if __name__ == "__main__":
