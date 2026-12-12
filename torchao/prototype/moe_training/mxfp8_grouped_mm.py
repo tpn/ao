@@ -37,7 +37,10 @@ from torchao.prototype.mx_formats.kernels import (
     triton_to_mxfp8_dim0,
 )
 from torchao.prototype.mx_formats.mx_tensor import MXTensor, to_mx
-from torchao.prototype.mx_formats.utils import _to_mxfp8_dim1_kernel_wrapper
+from torchao.prototype.mx_formats.utils import (
+    _to_mxfp8_dim1_kernel_wrapper,
+    from_blocked,
+)
 from torchao.quantization.quantize_.common import KernelPreference
 
 logger: logging.Logger = logging.getLogger(__name__)
@@ -90,7 +93,11 @@ def _to_mxfp8_then_scaled_grouped_mm(
     """
     # block_size is always 32 for MXFP8
     block_size = 32
-    _validate_grouped_mm_input_act(A, block_size)
+    _validate_grouped_mm_input_act(
+        A,
+        block_size,
+        pad_token_groups_for_grouped_mm=pad_token_groups_for_grouped_mm,
+    )
     output = _MXFP8GroupedMM.apply(
         A,
         B_t,
@@ -482,7 +489,12 @@ def _extract_or_quantize_1x32_emulated(
         tuple: (quantized_data, scales)
     """
     if isinstance(tensor, MXTensor):
-        return tensor.qdata, tensor.scale
+        scale = tensor.scale
+        if tensor.is_swizzled_scales:
+            scale = from_blocked(
+                scale, tensor.shape[0], tensor.shape[1] // block_size
+            ).contiguous()
+        return tensor.qdata, scale
     scale, qdata = to_mx(
         tensor,
         elem_dtype=torch.float8_e4m3fn,
@@ -524,7 +536,7 @@ def _compute_fwd_sm100(
         if not padded_input_act.is_swizzled_scales:
             # Convert scales to blocked layout for SM100 kernels
             input_act_scales_blocked = mx_block_rearrange_2d_M_groups_cuda(
-                padded_input_act.scales, padded_group_end_offsets
+                padded_input_act.scale, padded_group_end_offsets
             )
     else:
         input_act_e4m3, input_act_scales_blocked = mxfp8_quantize_2d_1x32_cutedsl(
@@ -624,7 +636,7 @@ def _compute_dgrad_sm100(
         if not grad_output.is_swizzled_scales:
             # Convert scales to blocked layout for SM100 kernels
             grad_output_scales_blocked = mx_block_rearrange_2d_M_groups_cuda(
-                grad_output.scales, group_end_offsets
+                grad_output.scale, group_end_offsets
             )
     else:
         grad_out_e4m3, grad_output_scales_blocked = mxfp8_quantize_2d_1x32_cutedsl(
@@ -914,9 +926,14 @@ def _dequantize_if_mxtensor(
         High-precision tensor
     """
     if isinstance(tensor, MXTensor):
+        scale = tensor.scale
+        if tensor.is_swizzled_scales:
+            scale = from_blocked(
+                scale, tensor.shape[0], tensor.shape[1] // block_size
+            ).contiguous()
         return triton_mxfp8_dequant_dim0(
             tensor.qdata,
-            tensor.scale.view(torch.uint8),  # Triton can't handle e8m0 directly yet
+            scale.view(torch.uint8),  # Triton can't handle e8m0 directly yet
             out_dtype=tensor.orig_dtype,
             scale_block_size=block_size,
         )
@@ -1066,6 +1083,7 @@ def round_up(x, y):
 def _validate_grouped_mm_input_act(
     input_act: torch.Tensor,
     block_size: int,
+    pad_token_groups_for_grouped_mm: bool = False,
 ) -> None:
     if not isinstance(input_act, MXTensor):
         return
@@ -1076,15 +1094,27 @@ def _validate_grouped_mm_input_act(
     assert input_act.block_size == block_size, (
         f"Expected MXTensor block_size={block_size}, but got {input_act.block_size}"
     )
-    assert not input_act.is_swizzled_scales, (
-        "MXTensor input scales must be unswizzled for grouped GEMM"
-    )
     assert input_act.qdata.ndim == 2, "MXTensor input_act data must be 2D"
-    assert input_act.scale.ndim == 2, "MXTensor input_act scale must be 2D"
-    assert input_act.scale.shape == (
-        input_act.shape[0],
-        input_act.shape[1] // block_size,
-    ), (
-        "MXTensor input scales must be rowwise with shape "
-        f"({input_act.shape[0]}, {input_act.shape[1] // block_size})"
-    )
+    if input_act.is_swizzled_scales:
+        assert not pad_token_groups_for_grouped_mm, (
+            "MXTensor input scales must be unswizzled when pad_token_groups_for_grouped_mm=True"
+        )
+        assert input_act.shape[0] % 128 == 0, (
+            "Pre-swizzled MXTensor input_act must have 128-row-aligned groups, "
+            f"got M={input_act.shape[0]}"
+        )
+        expected_rows = round_up(input_act.shape[0], 128)
+        expected_cols = round_up(input_act.shape[1] // block_size, 4)
+        assert input_act.scale.numel() == expected_rows * expected_cols, (
+            "Pre-swizzled MXTensor input scales numel must match blocked layout "
+            f"({expected_rows} * {expected_cols}), got {input_act.scale.shape}"
+        )
+    else:
+        assert input_act.scale.ndim == 2, "MXTensor input_act scale must be 2D"
+        assert input_act.scale.shape == (
+            input_act.shape[0],
+            input_act.shape[1] // block_size,
+        ), (
+            "MXTensor input scales must be rowwise with shape "
+            f"({input_act.shape[0]}, {input_act.shape[1] // block_size})"
+        )
