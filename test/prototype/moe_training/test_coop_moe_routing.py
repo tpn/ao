@@ -17,21 +17,27 @@ from torchao.prototype.moe_training.kernels import coop_cutlass_utils
 from torchao.prototype.moe_training.kernels.coop_cutlass_utils import (
     coop_cutlass_kernels_available,
     coop_cutlass_unavailable_reason,
+    resolve_coop_target_arch,
 )
 from torchao.prototype.moe_training.kernels.moe_routing import (
+    get_default_rht_matrix,
     moe_permute_pad,
     moe_permute_quantize_mxfp8,
+    moe_permute_rht_quantize_mxfp8,
     moe_route_and_pad,
     moe_route_and_quantize_mxfp8,
     moe_route_indices,
+    moe_route_rht_and_quantize_mxfp8,
     moe_unpermute_and_combine,
     torch_moe_permute_quantize_mxfp8,
+    torch_moe_permute_rht_quantize_mxfp8,
     torch_moe_route_indices,
 )
 from torchao.prototype.moe_training.mxfp8_grouped_mm import (
     _sm100_kernels_available,
     _to_mxfp8_then_scaled_grouped_mm,
 )
+from torchao.prototype.moe_training.nvfp4_training import hadamard_cutedsl_utils
 from torchao.prototype.mx_formats.config import ScaleCalculationMode
 from torchao.quantization.quantize_.common import KernelPreference
 
@@ -639,3 +645,178 @@ def test_graceful_fallback_when_coop_unavailable(monkeypatch):
     sel_large = torch.randint(0, 300, (64, 2), device="cuda", dtype=torch.int32)
     g, sc_idx, cnts, _, _ = moe_route_indices(sel_large, 300, alignment=32)
     assert cnts.shape == (300,) and int(cnts.sum().item()) == 128
+
+
+@pytest.mark.parametrize(
+    "cap,expected_std,expected_tcgen05",
+    [
+        ((10, 0), "sm_100a", "sm_100a"),  # B200 / GB200
+        ((10, 3), "sm_103a", "sm_103a"),  # B300 / GB300
+        ((10, 7), "sm_103f", "sm_103f"),  # Vera Rubin on CUDA 13.2 NVRTC
+        ((12, 0), "sm_120a", None),  # RTX 5080 / RTX PRO 6000
+        ((12, 1), "sm_121a", None),  # DGX Spark GB10
+    ],
+)
+def test_target_arch_resolution_and_tcgen05_gating(
+    monkeypatch, cap, expected_std, expected_tcgen05
+):
+    """Verify target resolution across Blackwell, Blackwell Ultra, DGX Spark,
+    and Vera Rubin (SM 10.7 family fallback ``sm_103f`` on CUDA 13.2 NVRTC), and
+    confirm ``tcgen05`` gating excludes SM 12.x consumer/workstation Blackwell.
+    """
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    monkeypatch.setattr(coop_cutlass_utils, "_coop_cutlass_toolchain_issue", lambda: "")
+    monkeypatch.setattr(
+        coop_cutlass_utils,
+        "_get_nvrtc_supported_archs",
+        lambda: (75, 80, 86, 89, 90, 100, 103, 110, 120, 121),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: cap)
+
+    assert resolve_coop_target_arch(require_tcgen05=False) == expected_std
+    assert resolve_coop_target_arch(require_tcgen05=True) == expected_tcgen05
+    assert hadamard_cutedsl_utils._is_tcgen05_sm() == (cap[0] in (10, 11))
+
+
+@_SKIP_IF_NO_COOP
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k,K",
+    [
+        (19, 4, 1, 32),
+        (45, 8, 2, 64),
+        (73, 16, 4, 96),
+        (128, 32, 8, 256),
+    ],
+)
+@pytest.mark.parametrize("blocked_scale_output", [False, True])
+@pytest.mark.parametrize("scaling_mode", ["rceil", "floor"])
+@pytest.mark.parametrize("has_scores", [False, True])
+def test_moe_permute_rht_quantize_mxfp8_bit_exact(
+    num_tokens: int,
+    num_experts: int,
+    top_k: int,
+    K: int,
+    blocked_scale_output: bool,
+    scaling_mode: str,
+    has_scores: bool,
+):
+    """Bit-exact validation of Warp Tensor Core ``16x16`` Hadamard RHT +
+    ``coop.reduce`` sub-warp MXFP8 quantization against PyTorch reference.
+    """
+    torch.manual_seed(101 + num_tokens + K)
+    x = torch.randn(num_tokens, K, device="cuda", dtype=torch.bfloat16)
+    selected = torch.randint(
+        0, num_experts, (num_tokens, top_k), device="cuda", dtype=torch.int32
+    )
+    scores = (
+        torch.rand(num_tokens, top_k, device="cuda", dtype=torch.float32)
+        if has_scores
+        else None
+    )
+    gather_idx, _, _, _, padded_ends = moe_route_indices(
+        selected, num_experts=num_experts, alignment=128
+    )
+
+    q_coop, s_coop = moe_permute_rht_quantize_mxfp8(
+        x,
+        gather_idx,
+        top_scores=scores,
+        padded_group_end_offsets=padded_ends,
+        top_k=top_k,
+        scaling_mode=scaling_mode,
+        blocked_scale_output=blocked_scale_output,
+        zero_slack_tail=True,
+        require_coop_cutlass=True,
+    )
+    q_ref, s_ref = torch_moe_permute_rht_quantize_mxfp8(
+        x,
+        gather_idx,
+        top_scores=scores,
+        padded_group_end_offsets=padded_ends,
+        top_k=top_k,
+        scaling_mode=scaling_mode,
+        blocked_scale_output=blocked_scale_output,
+    )
+    assert torch.equal(q_coop.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s_coop.view(torch.uint8), s_ref.view(torch.uint8))
+
+
+@_SKIP_IF_NO_COOP
+def test_moe_route_rht_and_quantize_mxfp8_autograd_and_compile():
+    """Verify end-to-end Hadamard-rotated MXFP8 MoE forward, backward (inverse
+    ``R^T`` unrotation + score gradient), and ``torch.compile(fullgraph=True)``.
+    """
+    torch.manual_seed(77)
+    T, D, H, E, K = 128, 256, 512, 8, 2
+    mm_pref = (
+        KernelPreference.AUTO
+        if _sm100_kernels_available()
+        else KernelPreference.EMULATED
+    )
+    rht = get_default_rht_matrix("cuda")
+
+    x_base = torch.randn(T, D, device="cuda", dtype=torch.bfloat16)
+    s_base = torch.softmax(
+        torch.randn(T, K, device="cuda", dtype=torch.float32), dim=-1
+    )
+    ids = torch.randint(0, E, (T, K), device="cuda", dtype=torch.int32)
+    w1_base = torch.randn(E, H, D, device="cuda", dtype=torch.bfloat16) * 0.05
+    w1_rot = (
+        (w1_base.reshape(-1, 16).float() @ rht.float())
+        .reshape_as(w1_base)
+        .to(torch.bfloat16)
+    )
+
+    x_tc = x_base.clone().requires_grad_(True)
+    s_tc = s_base.clone().requires_grad_(True)
+    w_tc = w1_rot.clone().requires_grad_(True)
+    mx_tc, meta_tc = moe_route_rht_and_quantize_mxfp8(
+        x_tc, ids, E, rht_matrix=rht, top_scores=s_tc
+    )
+    y_tc = _to_mxfp8_then_scaled_grouped_mm(
+        mx_tc,
+        w_tc.transpose(-2, -1),
+        offs=meta_tc.padded_group_end_offsets,
+        kernel_preference=mm_pref,
+        wgrad_with_hp=True,
+    )
+    out_tc = moe_unpermute_and_combine(y_tc, meta_tc)
+
+    x_em = x_base.clone().requires_grad_(True)
+    s_em = s_base.clone().requires_grad_(True)
+    w_em = w1_rot.clone().requires_grad_(True)
+    mx_em, meta_em = moe_route_rht_and_quantize_mxfp8(
+        x_em,
+        ids,
+        E,
+        rht_matrix=rht,
+        top_scores=s_em,
+        kernel_preference=KernelPreference.EMULATED,
+    )
+    y_em = _to_mxfp8_then_scaled_grouped_mm(
+        mx_em,
+        w_em.transpose(-2, -1),
+        offs=meta_em.padded_group_end_offsets,
+        kernel_preference=mm_pref,
+        wgrad_with_hp=True,
+    )
+    out_em = moe_unpermute_and_combine(
+        y_em, meta_em, kernel_preference=KernelPreference.EMULATED
+    )
+
+    grad_out = torch.randn_like(out_tc)
+    out_tc.backward(grad_out)
+    out_em.backward(grad_out)
+
+    torch.testing.assert_close(out_tc, out_em, rtol=0, atol=0)
+    torch.testing.assert_close(x_tc.grad, x_em.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(s_tc.grad, s_em.grad, rtol=1e-4, atol=1e-4)
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def compiled_rht_route(x_in, ids_in, sc_in):
+        mx, meta = moe_route_rht_and_quantize_mxfp8(x_in, ids_in, E, top_scores=sc_in)
+        return mx.qdata, mx.scale, meta.num_tokens_per_expert
+
+    qd, sc_o, cnt = compiled_rht_route(x_base, ids, s_base)
+    assert qd.shape[1] == D and int(cnt.sum().item()) == T * K
+    assert sc_o.dtype == torch.float8_e8m0fnu

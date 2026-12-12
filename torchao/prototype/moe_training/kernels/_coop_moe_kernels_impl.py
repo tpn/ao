@@ -1863,3 +1863,632 @@ def _coop_moe_unpermute_combine_scores_bwd_impl(
         stream,
     )
     return grad_x, grad_scores.view_as(top_scores)
+
+
+# =============================================================================
+# 5. Cross-Architecture Warp Tensor Core (mma.sync m16n8k16) + coop.reduce
+#    Fused MoE Gather + Score Scale + 16x16 Hadamard RHT + MXFP8 Quantize
+# =============================================================================
+
+
+@functools.cache
+def _compile_permute_rht_quantize_mxfp8_kernel(
+    device_index: int,
+    input_is_bf16: bool,
+    score_dtype_str: str,  # "none", "fp32", "bf16"
+    use_rceil: bool,
+    blocked_scale_output: bool,
+    has_offs: bool,
+    round_rht_to_bf16: bool,
+):
+    compile_opts = _get_compile_opts(device_index)
+    IN_DTYPE = cutlass.BFloat16 if input_is_bf16 else cutlass.Float32
+    IN_ALIGN = 16 if input_is_bf16 else 32
+    SCORE_DTYPE = cutlass.BFloat16 if score_dtype_str == "bf16" else cutlass.Float32
+    HAS_SCORES = score_dtype_str != "none"
+
+    WARPS_PER_CTA = 4
+    THREADS_PER_BLOCK = WARPS_PER_CTA * 32  # 128
+    M_WARP = 16
+    M_CTA = WARPS_PER_CTA * M_WARP  # 64 padded rows per CTA
+    SMEM_STRIDE = 36  # 32 cols + 4 pad avoids 32-bank SMEM conflicts
+    K_STEPS = 4  # 4 x 32-col MXFP8 blocks = 128 cols = 1 packed Uint32 scale word
+
+    @cute.struct
+    class WarpRhtShared:
+        s_in: cute.struct.Align[
+            cute.struct.MemRange[
+                cutlass.BFloat16, WARPS_PER_CTA * M_WARP * SMEM_STRIDE
+            ],
+            16,
+        ]
+        s_out: cute.struct.Align[
+            cute.struct.MemRange[
+                cutlass.Float8E4M3FN, WARPS_PER_CTA * M_WARP * SMEM_STRIDE
+            ],
+            16,
+        ]
+
+    @cute.kernel
+    def _kernel(
+        x_mk: cute.Tensor,
+        gather_idx: cute.Tensor,
+        rht_bt: cute.Tensor,  # (16, 16) bf16 = R^T, K-major
+        scores_t: Optional[cute.Tensor],
+        offs_t: Optional[cute.Tensor],
+        out_q: cute.Tensor,
+        out_s: cute.Tensor,
+        total_routed: Int32,
+        M_padded: Int32,
+        K: Int32,
+        k_blocks: Int32,
+        padded_scale_rows: Int32,
+        padded_scale_cols: Int32,
+        top_k: Int32,
+        num_experts: Int32,
+        blocked_scale_layout: cute.Layout,
+    ):
+        tid, _, _ = cute.arch.thread_idx()
+        bidx, bidy, _ = cute.arch.block_idx()
+        warp_id = Int32(tid) >> Int32(5)
+        lane = Int32(tid) & Int32(31)
+
+        subwarp = coop.this_warp().group_by(4)
+        sub_rank = subwarp.rank_as(Int32)  # 0..3
+        sub_id = lane >> Int32(2)  # 0..7
+
+        smem = cutlass.memory.SmemAllocator()
+        shared = smem.allocate(WarpRhtShared)
+
+        mma_op = warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16))
+        tiled_mma = cute.make_tiled_mma(mma_op)
+        thr_mma = tiled_mma.get_slice(lane)
+
+        m_warp_base = Int32(bidy) * Int32(M_CTA) + warp_id * Int32(M_WARP)
+        active_limit = (
+            padded_scale_rows if cutlass.const_expr(blocked_scale_output) else M_padded
+        )
+        if cutlass.const_expr(has_offs):
+            raw_end = offs_t[num_experts - Int32(1)]
+            if cutlass.const_expr(blocked_scale_output):
+                active_limit = ((raw_end + Int32(127)) >> Int32(7)) << Int32(7)
+            else:
+                active_limit = raw_end
+
+        if m_warp_base < active_limit:
+            # Load 16x16 BF16 RHT^T operand B into warp MMA registers once.
+            tCgB = thr_mma.partition_B(rht_bt)
+            tCrB = tiled_mma.make_fragment_B(tCgB)
+            cute.autovec_copy(tCgB, tCrB)
+
+            row0 = m_warp_base + sub_id
+            row1 = row0 + Int32(8)
+
+            routed0 = Int32(-1)
+            if row0 < M_padded:
+                routed0 = gather_idx[row0]
+            valid0 = (routed0 >= Int32(0)) and (routed0 < total_routed)
+            src0 = cutlass.select_(valid0, routed0 // top_k, Int32(0))
+            score0 = cutlass.Float32(1.0)
+            if cutlass.const_expr(HAS_SCORES):
+                if valid0:
+                    score0 = cutlass.Float32(scores_t[routed0])
+
+            routed1 = Int32(-1)
+            if row1 < M_padded:
+                routed1 = gather_idx[row1]
+            valid1 = (routed1 >= Int32(0)) and (routed1 < total_routed)
+            src1 = cutlass.select_(valid1, routed1 // top_k, Int32(0))
+            score1 = cutlass.Float32(1.0)
+            if cutlass.const_expr(HAS_SCORES):
+                if valid1:
+                    score1 = cutlass.Float32(scores_t[routed1])
+
+            warp_smem_off = warp_id * Int32(M_WARP * SMEM_STRIDE)
+            s_in_base = shared.s_in.data_ptr() + warp_smem_off
+            s_out_base = shared.s_out.data_ptr() + warp_smem_off
+
+            sA0 = cute.make_tensor(
+                s_in_base, cute.make_layout((16, 16), stride=(SMEM_STRIDE, 1))
+            )
+            sA1 = cute.make_tensor(
+                s_in_base + Int32(16),
+                cute.make_layout((16, 16), stride=(SMEM_STRIDE, 1)),
+            )
+            s_in_warp = cute.make_tensor(
+                s_in_base, cute.make_layout((16, SMEM_STRIDE), stride=(SMEM_STRIDE, 1))
+            )
+            s_out_warp = cute.make_tensor(
+                s_out_base, cute.make_layout((16, SMEM_STRIDE), stride=(SMEM_STRIDE, 1))
+            )
+
+            tCsA0 = thr_mma.partition_A(sA0)
+            tCsA1 = thr_mma.partition_A(sA1)
+            tCrA0 = tiled_mma.make_fragment_A(tCsA0)
+            tCrA1 = tiled_mma.make_fragment_A(tCsA1)
+
+            cC_dummy = cute.make_identity_tensor((16, 16))
+            tCcC = thr_mma.partition_C(cC_dummy)
+            tCrC0 = cute.make_rmem_tensor(tCcC.shape, cutlass.Float32)
+            tCrC1 = cute.make_rmem_tensor(tCcC.shape, cutlass.Float32)
+
+            scales_u32 = cute.recast_tensor(
+                cute.make_tensor(out_s.iterator, blocked_scale_layout)
+                if cutlass.const_expr(blocked_scale_output)
+                else out_s,
+                Uint32,
+            )
+
+            packed_s0 = Uint32(0)
+            packed_s1 = Uint32(0)
+            col_vec_off = sub_rank * Int32(8)
+            col_pair_off = sub_rank * Int32(2)
+
+            for step in cutlass.range_constexpr(K_STEPS):
+                kb = Int32(bidx) * Int32(K_STEPS) + Int32(step)
+                k_base = kb * Int32(32)
+
+                if k_base < K:
+                    # 1. Coalesced 128b/256b vectorized gather + score scale into warp SMEM
+                    if valid0:
+                        raw0 = cute.make_rmem_tensor((8,), IN_DTYPE)
+                        off0 = cutlass.Int64(src0) * cutlass.Int64(K) + cutlass.Int64(
+                            k_base + col_vec_off
+                        )
+                        cute.autovec_copy(
+                            cute.make_tensor(
+                                (x_mk.iterator + off0).align(IN_ALIGN),
+                                cute.make_layout(8),
+                            ),
+                            raw0,
+                        )
+                        for i in cutlass.range_constexpr(8):
+                            v0 = cutlass.Float32(raw0[i])
+                            if cutlass.const_expr(HAS_SCORES):
+                                v0 = v0 * score0
+                            s_in_warp[sub_id, col_vec_off + Int32(i)] = (
+                                cutlass.BFloat16(v0)
+                            )
+                    else:
+                        for i in cutlass.range_constexpr(8):
+                            s_in_warp[sub_id, col_vec_off + Int32(i)] = (
+                                cutlass.BFloat16(0.0)
+                            )
+
+                    if valid1:
+                        raw1 = cute.make_rmem_tensor((8,), IN_DTYPE)
+                        off1 = cutlass.Int64(src1) * cutlass.Int64(K) + cutlass.Int64(
+                            k_base + col_vec_off
+                        )
+                        cute.autovec_copy(
+                            cute.make_tensor(
+                                (x_mk.iterator + off1).align(IN_ALIGN),
+                                cute.make_layout(8),
+                            ),
+                            raw1,
+                        )
+                        for i in cutlass.range_constexpr(8):
+                            v1 = cutlass.Float32(raw1[i])
+                            if cutlass.const_expr(HAS_SCORES):
+                                v1 = v1 * score1
+                            s_in_warp[sub_id + Int32(8), col_vec_off + Int32(i)] = (
+                                cutlass.BFloat16(v1)
+                            )
+                    else:
+                        for i in cutlass.range_constexpr(8):
+                            s_in_warp[sub_id + Int32(8), col_vec_off + Int32(i)] = (
+                                cutlass.BFloat16(0.0)
+                            )
+
+                    cute.arch.sync_warp()
+
+                    # 2. Warp-level Tensor Core 16x16 Hadamard MMAs (two 16-col blocks = 32 cols)
+                    cute.autovec_copy(tCsA0, tCrA0)
+                    cute.autovec_copy(tCsA1, tCrA1)
+                    tCrC0.fill(cutlass.Float32(0.0))
+                    tCrC1.fill(cutlass.Float32(0.0))
+                    cute.gemm(tiled_mma, tCrC0, tCrA0, tCrB, tCrC0)
+                    cute.gemm(tiled_mma, tCrC1, tCrA1, tCrB, tCrC1)
+
+                    flat_c0 = cute.group_modes(tCrC0, 0, cute.rank(tCrC0))
+                    flat_c1 = cute.group_modes(tCrC1, 0, cute.rank(tCrC1))
+
+                    # In m16n8k16 (unrolled 2x along N=16):
+                    # indices (0, 1, 4, 5) belong to row0 (m = sub_id)
+                    # indices (2, 3, 6, 7) belong to row1 (m = sub_id + 8)
+                    vals0 = cute.make_rmem_tensor((8,), cutlass.Float32)
+                    vals1 = cute.make_rmem_tensor((8,), cutlass.Float32)
+                    vals0[0] = flat_c0[0]
+                    vals0[1] = flat_c0[1]
+                    vals0[2] = flat_c0[4]
+                    vals0[3] = flat_c0[5]
+                    vals0[4] = flat_c1[0]
+                    vals0[5] = flat_c1[1]
+                    vals0[6] = flat_c1[4]
+                    vals0[7] = flat_c1[5]
+
+                    vals1[0] = flat_c0[2]
+                    vals1[1] = flat_c0[3]
+                    vals1[2] = flat_c0[6]
+                    vals1[3] = flat_c0[7]
+                    vals1[4] = flat_c1[2]
+                    vals1[5] = flat_c1[3]
+                    vals1[6] = flat_c1[6]
+                    vals1[7] = flat_c1[7]
+
+                    if cutlass.const_expr(round_rht_to_bf16):
+                        for i in cutlass.range_constexpr(8):
+                            vals0[i] = cutlass.Float32(cutlass.BFloat16(vals0[i]))
+                            vals1[i] = cutlass.Float32(cutlass.BFloat16(vals1[i]))
+
+                    # 3. Cooperative 4-lane x 8-elem = 32-elem MXFP8 block amax via cuda.coop.cutlass
+                    vals0_td = coop.ThreadData.from_register_tensor(vals0)
+                    abs0_td = coop.ThreadData.from_fn(
+                        8,
+                        lambda i: _bitcast_scalar(cute.absf(vals0_td[i]), Uint32),
+                        dtype=Uint32,
+                    )
+                    amax0_bits = coop.reduce(subwarp, abs0_td, binary_op="max")
+
+                    vals1_td = coop.ThreadData.from_register_tensor(vals1)
+                    abs1_td = coop.ThreadData.from_fn(
+                        8,
+                        lambda i: _bitcast_scalar(cute.absf(vals1_td[i]), Uint32),
+                        dtype=Uint32,
+                    )
+                    amax1_bits = coop.reduce(subwarp, abs1_td, binary_op="max")
+
+                    scale0_u8 = Uint8(0)
+                    rcp0_f32 = cutlass.Float32(0.0)
+                    scale1_u8 = Uint8(0)
+                    rcp1_f32 = cutlass.Float32(0.0)
+                    if sub_rank == Int32(0):
+                        if valid0:
+                            scale0_u8, rcp0_f32 = _compute_mxfp8_scale_and_rcp(
+                                amax0_bits, use_rceil
+                            )
+                        if valid1:
+                            scale1_u8, rcp1_f32 = _compute_mxfp8_scale_and_rcp(
+                                amax1_bits, use_rceil
+                            )
+
+                    leader_lane = lane & Int32(28)
+                    rcp0_bcast = _bitcast_scalar(
+                        cute.arch.shuffle_sync(
+                            _bitcast_scalar(rcp0_f32, Uint32), leader_lane
+                        ),
+                        cutlass.Float32,
+                    )
+                    rcp1_bcast = _bitcast_scalar(
+                        cute.arch.shuffle_sync(
+                            _bitcast_scalar(rcp1_f32, Uint32), leader_lane
+                        ),
+                        cutlass.Float32,
+                    )
+
+                    # 4. Quantize to Float8E4M3FN and stage through SMEM for 64-bit coalesced STG.E.64
+                    q0_reg = cute.make_rmem_tensor((8,), cutlass.Float8E4M3FN)
+                    q1_reg = cute.make_rmem_tensor((8,), cutlass.Float8E4M3FN)
+                    scaled0_td = coop.ThreadData.from_fn(
+                        8, lambda i: vals0_td[i] * rcp0_bcast, dtype=cutlass.Float32
+                    )
+                    scaled1_td = coop.ThreadData.from_fn(
+                        8, lambda i: vals1_td[i] * rcp1_bcast, dtype=cutlass.Float32
+                    )
+                    vals0.store(scaled0_td.to_tensor_ssa(like=vals0))
+                    vals1.store(scaled1_td.to_tensor_ssa(like=vals1))
+                    q0_reg.store(vals0.load().to(cutlass.Float8E4M3FN))
+                    q1_reg.store(vals1.load().to(cutlass.Float8E4M3FN))
+
+                    s_out_warp[sub_id, col_pair_off + Int32(0)] = q0_reg[0]
+                    s_out_warp[sub_id, col_pair_off + Int32(1)] = q0_reg[1]
+                    s_out_warp[sub_id, col_pair_off + Int32(8)] = q0_reg[2]
+                    s_out_warp[sub_id, col_pair_off + Int32(9)] = q0_reg[3]
+                    s_out_warp[sub_id, col_pair_off + Int32(16)] = q0_reg[4]
+                    s_out_warp[sub_id, col_pair_off + Int32(17)] = q0_reg[5]
+                    s_out_warp[sub_id, col_pair_off + Int32(24)] = q0_reg[6]
+                    s_out_warp[sub_id, col_pair_off + Int32(25)] = q0_reg[7]
+
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(0)] = q1_reg[0]
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(1)] = q1_reg[1]
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(8)] = q1_reg[2]
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(9)] = q1_reg[3]
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(16)] = q1_reg[4]
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(17)] = q1_reg[5]
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(24)] = q1_reg[6]
+                    s_out_warp[sub_id + Int32(8), col_pair_off + Int32(25)] = q1_reg[7]
+
+                    cute.arch.sync_warp()
+
+                    if row0 < M_padded:
+                        out0_vec = cute.make_rmem_tensor((8,), cutlass.Float8E4M3FN)
+                        for i in cutlass.range_constexpr(8):
+                            out0_vec[i] = s_out_warp[sub_id, col_vec_off + Int32(i)]
+                        out_off0 = cutlass.Int64(row0) * cutlass.Int64(
+                            K
+                        ) + cutlass.Int64(k_base + col_vec_off)
+                        cute.autovec_copy(
+                            out0_vec,
+                            cute.make_tensor(
+                                (out_q.iterator + out_off0).align(8),
+                                cute.make_layout(8),
+                            ),
+                        )
+
+                    if row1 < M_padded:
+                        out1_vec = cute.make_rmem_tensor((8,), cutlass.Float8E4M3FN)
+                        for i in cutlass.range_constexpr(8):
+                            out1_vec[i] = s_out_warp[
+                                sub_id + Int32(8), col_vec_off + Int32(i)
+                            ]
+                        out_off1 = cutlass.Int64(row1) * cutlass.Int64(
+                            K
+                        ) + cutlass.Int64(k_base + col_vec_off)
+                        cute.autovec_copy(
+                            out1_vec,
+                            cute.make_tensor(
+                                (out_q.iterator + out_off1).align(8),
+                                cute.make_layout(8),
+                            ),
+                        )
+
+                    if cutlass.const_expr(blocked_scale_output):
+                        if sub_rank == Int32(0):
+                            packed_s0 = packed_s0 | (
+                                Uint32(scale0_u8) << Uint32(step * 8)
+                            )
+                            packed_s1 = packed_s1 | (
+                                Uint32(scale1_u8) << Uint32(step * 8)
+                            )
+                    else:
+                        if (sub_rank == Int32(0)) and (kb < k_blocks):
+                            if row0 < M_padded:
+                                out_s[cutlass.Int64(row0), cutlass.Int64(kb)] = (
+                                    scale0_u8
+                                )
+                            if row1 < M_padded:
+                                out_s[cutlass.Int64(row1), cutlass.Int64(kb)] = (
+                                    scale1_u8
+                                )
+
+                    cute.arch.sync_warp()
+
+            if cutlass.const_expr(blocked_scale_output):
+                kb_quad = Int32(bidx) * Int32(4)
+                if (sub_rank == Int32(0)) and (kb_quad < padded_scale_cols):
+                    if row0 < padded_scale_rows:
+                        scales_u32[cutlass.Int64(row0), cutlass.Int64(bidx)] = packed_s0
+                    if row1 < padded_scale_rows:
+                        scales_u32[cutlass.Int64(row1), cutlass.Int64(bidx)] = packed_s1
+
+    @cute.jit
+    def _launch(
+        x_mk: cute.Tensor,
+        gather_idx: cute.Tensor,
+        rht_bt: cute.Tensor,
+        scores_t: Optional[cute.Tensor],
+        offs_t: Optional[cute.Tensor],
+        out_q: cute.Tensor,
+        out_s: cute.Tensor,
+        total_routed: Int32,
+        M_padded: Int32,
+        K: Int32,
+        k_blocks: Int32,
+        padded_scale_rows: Int32,
+        padded_scale_cols: Int32,
+        top_k: Int32,
+        num_experts: Int32,
+        m_cta_tiles: Int32,
+        k_cta_tiles: Int32,
+        stream: cuda.CUstream,
+    ):
+        blocked_scale_layout = cute.make_layout((1,))
+        if cutlass.const_expr(blocked_scale_output):
+            m_block_tiles = cutlass.Int64(padded_scale_rows >> Int32(7))
+            k_block_tiles = cutlass.Int64(padded_scale_cols >> Int32(2))
+            psc_i64 = cutlass.Int64(padded_scale_cols)
+            blocked_scale_layout = cute.make_layout(
+                ((32, 4, m_block_tiles), (4, k_block_tiles)),
+                stride=(
+                    (16, 4, cutlass.Int64(128) * psc_i64),
+                    (1, cutlass.Int64(512)),
+                ),
+            )
+        _kernel(
+            x_mk,
+            gather_idx,
+            rht_bt,
+            scores_t,
+            offs_t,
+            out_q,
+            out_s,
+            total_routed,
+            M_padded,
+            K,
+            k_blocks,
+            padded_scale_rows,
+            padded_scale_cols,
+            top_k,
+            num_experts,
+            blocked_scale_layout,
+        ).launch(
+            grid=(k_cta_tiles, m_cta_tiles, 1),
+            block=(THREADS_PER_BLOCK, 1, 1),
+            stream=stream,
+        )
+
+    sym_t = cute.sym_int()
+    sym_m = cute.sym_int()
+    sym_k = cute.sym_int(divisibility=32)
+    sym_kb = cute.sym_int()
+    fake_x = make_fake_tensor(IN_DTYPE, (sym_t, sym_k), stride=(sym_k, 1))
+    fake_gather = make_fake_tensor(Int32, (sym_m,), stride=(1,))
+    fake_rht = make_fake_tensor(cutlass.BFloat16, (16, 16), stride=(16, 1))
+    fake_scores = (
+        make_fake_tensor(SCORE_DTYPE, (cute.sym_int(),), stride=(1,))
+        if HAS_SCORES
+        else None
+    )
+    fake_offs = (
+        make_fake_tensor(Int32, (cute.sym_int(),), stride=(1,)) if has_offs else None
+    )
+    fake_out_q = make_fake_tensor(
+        cutlass.Float8E4M3FN, (sym_m, sym_k), stride=(sym_k, 1)
+    )
+    if blocked_scale_output:
+        fake_out_s = make_fake_tensor(Uint8, (cute.sym_int(),), stride=(1,))
+    else:
+        fake_out_s = make_fake_tensor(Uint8, (sym_m, sym_kb), stride=(sym_kb, 1))
+
+    return cute.compile(
+        _launch,
+        fake_x,
+        fake_gather,
+        fake_rht,
+        fake_scores,
+        fake_offs,
+        fake_out_q,
+        fake_out_s,
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Int32(0),
+        Int32(128),
+        Int32(4),
+        Int32(1),
+        Int32(1),
+        Int32(1),
+        Int32(1),
+        make_fake_stream(),
+        options=compile_opts,
+    )
+
+
+def _coop_moe_permute_rht_quantize_mxfp8_impl(
+    x: torch.Tensor,
+    gather_indices: torch.Tensor,
+    rht_matrix: torch.Tensor,
+    top_scores: Optional[torch.Tensor] = None,
+    padded_group_end_offsets: Optional[torch.Tensor] = None,
+    top_k: int = 1,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+    round_rht_to_bf16: bool = False,
+    zero_slack_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if x.ndim != 2:
+        raise ValueError(f"x must be 2D (num_tokens, K), got {x.shape}")
+    if x.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"x must be bfloat16 or float32, got {x.dtype}")
+    num_tokens, K = x.shape
+    if K % 32 != 0:
+        raise ValueError(f"K must be divisible by MXFP8 block_size=32, got {K}")
+    if rht_matrix.shape != (16, 16) or rht_matrix.dtype != torch.bfloat16:
+        raise ValueError(
+            f"rht_matrix must be (16, 16) bfloat16, got {rht_matrix.shape} {rht_matrix.dtype}"
+        )
+    if gather_indices.ndim != 1 or gather_indices.dtype != torch.int32:
+        raise ValueError("gather_indices must be a 1D int32 tensor")
+    if top_k <= 0:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+    mode = scaling_mode.lower()
+    if mode not in ("rceil", "floor"):
+        raise ValueError(
+            f"scaling_mode must be 'rceil' or 'floor', got {scaling_mode!r}"
+        )
+
+    x_contig = x.contiguous()
+    gather_contig = gather_indices.contiguous()
+    rht_bt = rht_matrix.t().contiguous()
+    M_padded = gather_contig.numel()
+    k_blocks = K // 32
+    padded_scale_rows = ceil_div(M_padded, 128) * 128
+    padded_scale_cols = ceil_div(k_blocks, 4) * 4
+
+    out_q = torch.empty((M_padded, K), device=x.device, dtype=torch.float8_e4m3fn)
+    if blocked_scale_output:
+        out_s_u8 = torch.empty(
+            (padded_scale_rows * padded_scale_cols,),
+            device=x.device,
+            dtype=torch.uint8,
+        )
+    else:
+        out_s_u8 = torch.empty((M_padded, k_blocks), device=x.device, dtype=torch.uint8)
+
+    if M_padded == 0:
+        out_s_u8.zero_()
+        scales_out = (
+            out_s_u8.view(torch.float8_e8m0fnu).view(
+                padded_scale_rows, padded_scale_cols
+            )
+            if blocked_scale_output
+            else out_s_u8.view(torch.float8_e8m0fnu)
+        )
+        return out_q, scales_out
+
+    scores_flat: Optional[torch.Tensor] = None
+    score_dtype_str = "none"
+    if top_scores is not None:
+        if top_scores.dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError(
+                f"top_scores must be bfloat16 or float32, got {top_scores.dtype}"
+            )
+        scores_flat = top_scores.reshape(-1).contiguous()
+        score_dtype_str = "bf16" if scores_flat.dtype == torch.bfloat16 else "fp32"
+
+    offs_contig: Optional[torch.Tensor] = None
+    num_experts = 1
+    if padded_group_end_offsets is not None and not zero_slack_tail:
+        if (
+            padded_group_end_offsets.ndim != 1
+            or padded_group_end_offsets.dtype != torch.int32
+        ):
+            raise ValueError("padded_group_end_offsets must be a 1D int32 tensor")
+        offs_contig = padded_group_end_offsets.contiguous()
+        num_experts = offs_contig.numel()
+
+    row_bound = padded_scale_rows if blocked_scale_output else M_padded
+    m_cta_tiles = ceil_div(row_bound, 64)
+    k_cta_tiles = ceil_div(K, 128)
+
+    dev_idx = (
+        x.device.index if x.device.index is not None else torch.cuda.current_device()
+    )
+    fn = _compile_permute_rht_quantize_mxfp8_kernel(
+        dev_idx,
+        x.dtype == torch.bfloat16,
+        score_dtype_str,
+        mode == "rceil",
+        blocked_scale_output,
+        offs_contig is not None,
+        round_rht_to_bf16,
+    )
+    stream = cuda.CUstream(int(torch.cuda.current_stream(x.device).cuda_stream))
+    fn(
+        x_contig,
+        gather_contig,
+        rht_bt,
+        scores_flat,
+        offs_contig,
+        out_q,
+        out_s_u8,
+        int(num_tokens * top_k),
+        int(M_padded),
+        int(K),
+        int(k_blocks),
+        int(padded_scale_rows),
+        int(padded_scale_cols),
+        int(top_k),
+        int(num_experts),
+        int(m_cta_tiles),
+        int(k_cta_tiles),
+        stream,
+    )
+
+    if blocked_scale_output:
+        scales_out = out_s_u8.view(torch.float8_e8m0fnu).view(
+            padded_scale_rows, padded_scale_cols
+        )
+    else:
+        scales_out = out_s_u8.view(torch.float8_e8m0fnu)
+    return out_q, scales_out

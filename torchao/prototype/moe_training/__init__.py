@@ -6,6 +6,7 @@ from torchao.prototype.moe_training.kernels.moe_routing import (
     moe_route_and_pad,
     moe_route_and_quantize_mxfp8,
     moe_route_indices,
+    moe_route_rht_and_quantize_mxfp8,
     moe_unpermute_and_combine,
 )
 from torchao.prototype.moe_training.mxfp8_grouped_mm import (
@@ -19,5 +20,6 @@ __all__ = [
     "moe_route_and_pad",
     "moe_route_and_quantize_mxfp8",
     "moe_route_indices",
+    "moe_route_rht_and_quantize_mxfp8",
     "moe_unpermute_and_combine",
 ]

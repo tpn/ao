@@ -17,17 +17,22 @@ import torch.nn.functional as F
 from tabulate import tabulate
 from triton.testing import do_bench
 
+from torchao.float8.float8_utils import compute_error
 from torchao.prototype.moe_training.ep.kernels import generate_permute_indices
 from torchao.prototype.moe_training.kernels.coop_cutlass_utils import (
-    coop_cutlass_kernels_available,
+    coop_tcgen05_tmem_kernels_available,
     raise_if_coop_cutlass_unavailable,
+    resolve_coop_target_arch,
 )
 from torchao.prototype.moe_training.kernels.moe_routing import (
     _coop_moe_unpermute_combine_scores_bwd_op,
+    get_default_rht_matrix,
     moe_permute_quantize_mxfp8,
+    moe_permute_rht_quantize_mxfp8,
     moe_route_and_pad,
     moe_route_and_quantize_mxfp8,
     moe_route_indices,
+    moe_route_rht_and_quantize_mxfp8,
     moe_unpermute_and_combine,
     moe_unpermute_combine,
 )
@@ -39,9 +44,40 @@ from torchao.prototype.moe_training.mxfp8_grouped_mm import (
     _sm100_kernels_available,
     _to_mxfp8_then_scaled_grouped_mm,
 )
+from torchao.prototype.mx_formats.config import ScaleCalculationMode
 from torchao.prototype.mx_formats.kernels import triton_to_mxfp8_dim0
+from torchao.prototype.mx_formats.mx_tensor import MXTensor, to_mx
 from torchao.prototype.mx_formats.utils import to_blocked
 from torchao.utils import ceil_div
+
+
+def _can_run_cutedsl_mxfp8_quant() -> bool:
+    try:
+        x = torch.zeros((128, 128), device="cuda", dtype=torch.bfloat16)
+        offs = torch.tensor([128], device="cuda", dtype=torch.int32)
+        mxfp8_quantize_2d_1x32_cutedsl(
+            x, block_size=32, scaling_mode="rceil", offs=offs
+        )
+        torch.cuda.synchronize()
+        return True
+    except Exception:
+        return False
+
+
+def _can_run_scaled_grouped_mm_mxfp8() -> bool:
+    try:
+        a = torch.zeros((128, 128), device="cuda", dtype=torch.float8_e4m3fn)
+        b = torch.zeros((1, 128, 128), device="cuda", dtype=torch.float8_e4m3fn)
+        sa = torch.zeros((128, 4), device="cuda", dtype=torch.float8_e8m0fnu)
+        sb = torch.zeros((128, 4), device="cuda", dtype=torch.float8_e8m0fnu)
+        offs = torch.tensor([128], device="cuda", dtype=torch.int32)
+        torch._scaled_grouped_mm(
+            a, b.transpose(-2, -1), sa, sb, offs=offs, out_dtype=torch.bfloat16
+        )
+        torch.cuda.synchronize()
+        return True
+    except Exception:
+        return False
 
 
 def _free_vram_gib() -> float:
@@ -326,15 +362,15 @@ def _bench_one_permute_quantize_shape(s: MoEShape, is_sm100: bool) -> list:
 
 
 def run_permute_quantize_benchmarks(shapes: list[MoEShape]) -> None:
-    is_sm100 = torch.cuda.get_device_capability() == (10, 0)
-    quant_tag = "CuteDSL-SM100" if is_sm100 else "Triton"
+    has_cutedsl_mxfp8 = _can_run_cutedsl_mxfp8_quant()
+    quant_tag = "CuteDSL-SM100" if has_cutedsl_mxfp8 else "Triton"
     print(
         f"\n=== 2. Fused Route + Gather + Score-Scale + Pad + MXFP8 1x32 Quantize (vs {quant_tag} Baseline) ==="
     )
     rows = []
     for s in shapes:
         torch.cuda.empty_cache()
-        rows.append(_bench_one_permute_quantize_shape(s, is_sm100))
+        rows.append(_bench_one_permute_quantize_shape(s, has_cutedsl_mxfp8))
         torch.cuda.empty_cache()
 
     print(
@@ -733,7 +769,9 @@ def _bench_one_layer_shape(s: MoEShape, is_sm100: bool) -> list[list]:
 
 def run_end_to_end_moe_layer_benchmarks() -> None:
     torch.cuda.empty_cache()
-    is_sm100 = torch.cuda.get_device_capability() == (10, 0)
+    can_scaled_gmm = (
+        _can_run_scaled_grouped_mm_mxfp8() and _can_run_cutedsl_mxfp8_quant()
+    )
     free_gib = _free_vram_gib()
     if free_gib >= 24.0:
         layer_shapes = [
@@ -751,12 +789,12 @@ def run_end_to_end_moe_layer_benchmarks() -> None:
         ]
 
     print(
-        f"\n=== 4. End-to-End SwiGLU MoE Layer (Routing + Permute + 3x Grouped GEMM + Combine, SM100_MXFP8={is_sm100}, FreeVRAM={free_gib:.1f}GiB) ==="
+        f"\n=== 4. End-to-End SwiGLU MoE Layer (Routing + Permute + 3x Grouped GEMM + Combine, HW_MXFP8={can_scaled_gmm}, FreeVRAM={free_gib:.1f}GiB) ==="
     )
     rows = []
     for s in layer_shapes:
         torch.cuda.empty_cache()
-        rows.extend(_bench_one_layer_shape(s, is_sm100))
+        rows.extend(_bench_one_layer_shape(s, can_scaled_gmm))
         torch.cuda.empty_cache()
 
     print(
@@ -777,14 +815,208 @@ def run_end_to_end_moe_layer_benchmarks() -> None:
     )
 
 
+def _baseline_route_permute_rht_quantize_mxfp8(
+    x: torch.Tensor,
+    selected_experts: torch.Tensor,
+    top_scores: torch.Tensor,
+    rht_mat: torch.Tensor,
+    num_experts: int,
+    top_k: int,
+    use_sm100_cutedsl_quant: bool,
+    alignment: int = 128,
+):
+    """Unfused multi-kernel MoE route -> gather -> score -> pad -> 16x16 RHT GEMM -> MXFP8 quantize."""
+    flat = selected_experts.view(-1)
+    R = flat.numel()
+    max_len = ceil_div(R + num_experts * alignment, alignment) * alignment
+    counts = torch.histc(flat, bins=num_experts, min=0, max=num_experts).to(torch.int32)
+    sorted_pos = torch.argsort(flat, stable=True)
+    sorted_scores = top_scores.view(-1)[sorted_pos]
+
+    routed = x[sorted_pos // top_k]
+    routed = (routed.to(torch.float32) * sorted_scores.unsqueeze(-1)).to(torch.bfloat16)
+
+    permuted_indices, _, m_offsets = generate_permute_indices(
+        counts,
+        experts_per_rank=num_experts,
+        num_ranks=1,
+        max_len=max_len,
+        alignment=alignment,
+    )
+    routed_with_dummy = torch.vstack((routed, routed.new_zeros((1, routed.shape[-1]))))
+    padded_bf16 = routed_with_dummy[permuted_indices, :]
+
+    # 16x16 Hadamard RHT via cuBLAS BF16 Tensor Core GEMM
+    rotated_bf16 = (padded_bf16.reshape(-1, 16) @ rht_mat).reshape(max_len, x.shape[1])
+
+    if use_sm100_cutedsl_quant:
+        q_data, scales_blocked = mxfp8_quantize_2d_1x32_cutedsl(
+            rotated_bf16,
+            block_size=32,
+            scaling_mode="rceil",
+            offs=m_offsets,
+        )
+    else:
+        q_data, scales_rm = triton_to_mxfp8_dim0(
+            rotated_bf16, inner_block_size=32, scaling_mode="rceil"
+        )
+        psc = ceil_div(x.shape[1] // 32, 4) * 4
+        scales_blocked = to_blocked(scales_rm, use_triton_kernel=True).view(
+            max_len, psc
+        )
+    return q_data, scales_blocked, m_offsets
+
+
+def _bench_one_tensor_core_rht_shape(s: MoEShape, has_cutedsl_mxfp8: bool) -> list:
+    torch.manual_seed(11)
+    x = torch.randn(s.num_tokens, s.dim, device="cuda", dtype=torch.bfloat16)
+    scores = torch.rand(s.num_tokens, s.top_k, device="cuda", dtype=torch.float32)
+    selected = torch.randint(
+        0, s.num_experts, (s.num_tokens, s.top_k), device="cuda", dtype=torch.int64
+    )
+    selected_i32 = selected.to(torch.int32)
+    rht_mat = get_default_rht_matrix("cuda")
+
+    g, _, _, _, pe = moe_route_indices(
+        selected_i32,
+        s.num_experts,
+        alignment=128,
+        require_coop_cutlass=True,
+    )
+    active_rows = int(pe[-1].item())
+    logical_bytes = (
+        s.num_tokens * s.dim * 2
+        + active_rows * s.dim * 1
+        + active_rows * (s.dim // 32) * 1
+    )
+
+    coop_rht_kernel_us = _bench_us(
+        lambda: moe_permute_rht_quantize_mxfp8(
+            x,
+            g,
+            rht_matrix=rht_mat,
+            top_scores=scores,
+            padded_group_end_offsets=pe,
+            top_k=s.top_k,
+            require_coop_cutlass=True,
+        )
+    )
+    coop_rht_e2e_us = _bench_us(
+        lambda: moe_route_rht_and_quantize_mxfp8(
+            x,
+            selected_i32,
+            s.num_experts,
+            rht_matrix=rht_mat,
+            top_scores=scores,
+            alignment=128,
+        )
+    )
+    coop_peak_mib = _measure_peak_mib(
+        lambda: moe_route_rht_and_quantize_mxfp8(
+            x,
+            selected_i32,
+            s.num_experts,
+            rht_matrix=rht_mat,
+            top_scores=scores,
+            alignment=128,
+        )
+    )
+    coop_gbps = (logical_bytes / (coop_rht_e2e_us * 1e-6)) / 1e9
+    coop_kernel_gbps = (logical_bytes / (coop_rht_kernel_us * 1e-6)) / 1e9
+
+    try:
+        torch.cuda.empty_cache()
+        base_peak_mib = _measure_peak_mib(
+            lambda: _baseline_route_permute_rht_quantize_mxfp8(
+                x,
+                selected,
+                scores,
+                rht_mat,
+                s.num_experts,
+                s.top_k,
+                has_cutedsl_mxfp8,
+                128,
+            )
+        )
+        base_e2e_us = _bench_us(
+            lambda: _baseline_route_permute_rht_quantize_mxfp8(
+                x,
+                selected,
+                scores,
+                rht_mat,
+                s.num_experts,
+                s.top_k,
+                has_cutedsl_mxfp8,
+                128,
+            )
+        )
+        base_us_str = f"{base_e2e_us:.1f}"
+        speedup_str = f"{base_e2e_us / coop_rht_e2e_us:.2f}x"
+        base_gbps = (logical_bytes / (base_e2e_us * 1e-6)) / 1e9
+        bw_str = f"{base_gbps:.0f} -> {coop_gbps:.0f} ({coop_kernel_gbps:.0f})"
+        mem_str = f"{base_peak_mib:.0f} -> {coop_peak_mib:.0f}"
+    except torch.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        base_us_str = "OOM"
+        speedup_str = "OOM -> OK"
+        bw_str = f"OOM -> {coop_gbps:.0f} ({coop_kernel_gbps:.0f})"
+        mem_str = f"OOM -> {coop_peak_mib:.0f}"
+
+    return [
+        s.name,
+        base_us_str,
+        f"{coop_rht_e2e_us:.1f}",
+        f"{coop_rht_kernel_us:.1f}",
+        speedup_str,
+        bw_str,
+        mem_str,
+    ]
+
+
+def run_tensor_core_rht_moe_benchmarks(shapes: list[MoEShape]) -> None:
+    has_cutedsl_mxfp8 = _can_run_cutedsl_mxfp8_quant()
+    quant_tag = (
+        "cuBLAS-RHT + CuteDSL-SM100" if has_cutedsl_mxfp8 else "cuBLAS-RHT + Triton"
+    )
+    print(
+        f"\n=== 5. Tensor Core Fusion A: Fused MoE Gather + Score + Warp MMA 16x16 RHT + coop.reduce MXFP8 (vs {quant_tag}) ==="
+    )
+    rows = []
+    for s in shapes:
+        torch.cuda.empty_cache()
+        rows.append(_bench_one_tensor_core_rht_shape(s, has_cutedsl_mxfp8))
+        torch.cuda.empty_cache()
+
+    print(
+        tabulate(
+            rows,
+            headers=[
+                "Shape",
+                "Unfused RHT+MXFP8 (us)",
+                "Coop+TC Route+RHT+Q (us)",
+                "Coop+TC RHT+Q Kernel (us)",
+                "E2E Speedup",
+                "Logical BW GB/s: Base -> Coop (Kernel)",
+                "Peak Mem MiB (Base -> Coop)",
+            ],
+            tablefmt="github",
+        )
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Benchmark cuda.coop.cutlass fused MoE routing & quantization in torchao"
+        description="Benchmark cuda.coop.cutlass fused MoE routing, MXFP8 quantization, and Tensor Core fusions in torchao"
     )
     parser.add_argument(
         "--skip-layer",
         action="store_true",
         help="Skip end-to-end 3x grouped GEMM MoE layer benchmarks",
+    )
+    parser.add_argument(
+        "--only-tensor-core",
+        action="store_true",
+        help="Run only Tensor Core + cuda.coop.cutlass fusion benchmarks (Sections 5 & 6)",
     )
     args = parser.parse_args()
 
@@ -792,16 +1024,28 @@ def main() -> None:
     props = torch.cuda.get_device_properties(0)
     print(
         f"GPU: {props.name} (SM{props.major}{props.minor}, "
-        f"{props.total_memory / (1024**3):.1f} GiB) | "
-        f"PyTorch {torch.__version__} | "
-        f"coop_cutlass_kernels_available={coop_cutlass_kernels_available()}"
+        f"{props.total_memory / (1024**3):.1f} GiB, "
+        f"target={resolve_coop_target_arch()}, "
+        f"tcgen05_tmem={coop_tcgen05_tmem_kernels_available()}) | "
+        f"PyTorch {torch.__version__}"
     )
 
-    run_routing_benchmarks(DEFAULT_SHAPES)
-    run_permute_quantize_benchmarks(DEFAULT_SHAPES)
-    run_unpermute_combine_benchmarks(DEFAULT_SHAPES)
-    if not args.skip_layer:
-        run_end_to_end_moe_layer_benchmarks()
+    free_gib = _free_vram_gib()
+    shapes = DEFAULT_SHAPES
+    if free_gib < 20.0:
+        # Avoid host/swap thrashing on <=16 GiB cards for the 32,768-row x 7,168 DSV3-4096 case
+        shapes = [
+            s for s in DEFAULT_SHAPES if (s.num_tokens * s.top_k * s.dim * 2) <= 3e8
+        ]
+
+    if not args.only_tensor_core:
+        run_routing_benchmarks(DEFAULT_SHAPES)
+        run_permute_quantize_benchmarks(shapes)
+        run_unpermute_combine_benchmarks(shapes)
+        if not args.skip_layer:
+            run_end_to_end_moe_layer_benchmarks()
+
+    run_tensor_core_rht_moe_benchmarks(shapes)
 
 
 if __name__ == "__main__":

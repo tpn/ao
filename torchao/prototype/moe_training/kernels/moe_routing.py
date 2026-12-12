@@ -14,6 +14,12 @@ from typing import NamedTuple, Optional
 import torch
 
 from torchao.prototype.moe_training.kernels import coop_cutlass_utils
+from torchao.prototype.moe_training.nvfp4_training.hadamard_utils import (
+    DEFAULT_SIGN_VECTOR,
+    _device_key,
+    get_hadamard_matrix,
+    get_rht_matrix,
+)
 from torchao.prototype.mx_formats.config import ScaleCalculationMode
 from torchao.prototype.mx_formats.mx_tensor import MXTensor, to_mx
 from torchao.prototype.mx_formats.utils import to_blocked
@@ -21,6 +27,24 @@ from torchao.quantization.quantize_.common import KernelPreference
 from torchao.utils import ceil_div
 
 _MAX_COOP_EXPERTS = 256
+
+
+def get_default_rht_matrix(
+    device: torch.device | str,
+    sign_vector: tuple[int, ...] = DEFAULT_SIGN_VECTOR,
+) -> torch.Tensor:
+    """Return the ``(16, 16)`` ``bfloat16`` Random Hadamard Transform matrix on ``device``."""
+    if torch.compiler.is_compiling():
+        signs = torch.tensor(sign_vector, dtype=torch.bfloat16, device=device)
+        return signs.unsqueeze(1) * get_hadamard_matrix(
+            16, device=device, dtype=torch.bfloat16
+        )
+    return get_rht_matrix(
+        tuple(int(v) for v in sign_vector),
+        _device_key(device),
+        torch.bfloat16,
+        16,
+    )
 
 
 class MoERoutingMetadata(NamedTuple):
@@ -290,6 +314,75 @@ def torch_moe_unpermute_combine_scores_bwd(
     return grad_x, grad_scores
 
 
+def torch_moe_permute_rht_quantize_mxfp8(
+    x: torch.Tensor,
+    gather_indices: torch.Tensor,
+    rht_matrix: Optional[torch.Tensor] = None,
+    top_scores: Optional[torch.Tensor] = None,
+    padded_group_end_offsets: Optional[torch.Tensor] = None,
+    top_k: int = 1,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+    round_rht_to_bf16: bool = False,
+    zero_slack_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PyTorch fallback for ``moe_permute_rht_quantize_mxfp8`` (gather + score + 16x16 RHT + MXFP8)."""
+    del padded_group_end_offsets, zero_slack_tail
+    _, mode_enum = _normalize_scaling_mode(scaling_mode)
+    if x.ndim != 2:
+        raise ValueError(f"x must be 2D (num_tokens, K), got {x.shape}")
+    if x.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"x must be bfloat16 or float32, got {x.dtype}")
+    _, K = x.shape
+    if K % 32 != 0:
+        raise ValueError(f"K must be divisible by 32, got {K}")
+
+    rht = get_default_rht_matrix(x.device) if rht_matrix is None else rht_matrix
+    if rht.shape != (16, 16) or rht.dtype != torch.bfloat16:
+        raise ValueError(
+            f"rht_matrix must be (16, 16) bfloat16, got {rht.shape} {rht.dtype}"
+        )
+
+    M_padded = gather_indices.shape[0]
+    k_blocks = K // 32
+    padded_scale_rows = ((M_padded + 127) // 128) * 128
+    padded_scale_cols = ((k_blocks + 3) // 4) * 4
+
+    if M_padded == 0:
+        q_empty = x.new_empty((0, K), dtype=torch.float8_e4m3fn)
+        s_shape = (
+            (padded_scale_rows, padded_scale_cols)
+            if blocked_scale_output
+            else (0, k_blocks)
+        )
+        s_empty = x.new_zeros(s_shape, dtype=torch.float8_e8m0fnu)
+        return q_empty, s_empty
+
+    padded_bf16 = torch_moe_permute_pad(
+        x,
+        gather_indices,
+        top_scores=top_scores,
+        top_k=top_k,
+    ).to(torch.bfloat16)
+
+    # Apply 16x16 Random Hadamard Transform in FP32 accumulation (matching Tensor Core MMA)
+    rotated = (
+        padded_bf16.reshape(-1, 16).to(torch.float32) @ rht.to(torch.float32)
+    ).reshape(M_padded, K)
+    if round_rht_to_bf16:
+        rotated = rotated.to(torch.bfloat16)
+
+    scales, q_data = to_mx(
+        rotated,
+        elem_dtype=torch.float8_e4m3fn,
+        block_size=32,
+        scaling_mode=mode_enum,
+    )
+    if blocked_scale_output:
+        scales = to_blocked(scales).view(padded_scale_rows, padded_scale_cols)
+    return q_data, scales
+
+
 # =============================================================================
 # Custom Operators + FakeTensor Registrations for torch.compile(fullgraph=True)
 # =============================================================================
@@ -523,6 +616,86 @@ def _fake_coop_moe_unpermute_combine_scores_bwd_op(
     return torch.empty_like(probe_x), torch.empty_like(top_scores)
 
 
+@torch.library.custom_op(
+    "torchao::coop_moe_permute_rht_quantize_mxfp8", mutates_args=()
+)
+def _coop_moe_permute_rht_quantize_mxfp8_op(
+    x: torch.Tensor,
+    gather_indices: torch.Tensor,
+    rht_matrix: torch.Tensor,
+    top_scores: Optional[torch.Tensor] = None,
+    padded_group_end_offsets: Optional[torch.Tensor] = None,
+    top_k: int = 1,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+    round_rht_to_bf16: bool = False,
+    zero_slack_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    coop_cutlass_utils.raise_if_coop_cutlass_unavailable(
+        "coop_moe_permute_rht_quantize_mxfp8"
+    )
+    from torchao.prototype.moe_training.kernels._coop_moe_kernels_impl import (
+        _coop_moe_permute_rht_quantize_mxfp8_impl,
+    )
+
+    return _coop_moe_permute_rht_quantize_mxfp8_impl(
+        x,
+        gather_indices,
+        rht_matrix,
+        top_scores=top_scores,
+        padded_group_end_offsets=padded_group_end_offsets,
+        top_k=top_k,
+        scaling_mode=scaling_mode,
+        blocked_scale_output=blocked_scale_output,
+        round_rht_to_bf16=round_rht_to_bf16,
+        zero_slack_tail=zero_slack_tail,
+    )
+
+
+@_coop_moe_permute_rht_quantize_mxfp8_op.register_fake
+def _fake_coop_moe_permute_rht_quantize_mxfp8_op(
+    x: torch.Tensor,
+    gather_indices: torch.Tensor,
+    rht_matrix: torch.Tensor,
+    top_scores: Optional[torch.Tensor] = None,
+    padded_group_end_offsets: Optional[torch.Tensor] = None,
+    top_k: int = 1,
+    scaling_mode: str = "rceil",
+    blocked_scale_output: bool = True,
+    round_rht_to_bf16: bool = False,
+    zero_slack_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del (
+        top_scores,
+        padded_group_end_offsets,
+        top_k,
+        round_rht_to_bf16,
+        zero_slack_tail,
+    )
+    if x.ndim != 2:
+        raise ValueError(f"x must be 2D, got {x.shape}")
+    if x.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError(f"x must be bfloat16 or float32, got {x.dtype}")
+    if rht_matrix.shape != (16, 16) or rht_matrix.dtype != torch.bfloat16:
+        raise ValueError(
+            f"rht_matrix must be (16, 16) bfloat16, got {rht_matrix.shape} {rht_matrix.dtype}"
+        )
+    _normalize_scaling_mode(scaling_mode)
+    M_padded = gather_indices.shape[0]
+    K = x.shape[1]
+    k_blocks = K // 32
+    padded_scale_rows = ((M_padded + 127) // 128) * 128
+    padded_scale_cols = ((k_blocks + 3) // 4) * 4
+    q_data = x.new_empty((M_padded, K), dtype=torch.float8_e4m3fn)
+    scale_shape = (
+        (padded_scale_rows, padded_scale_cols)
+        if blocked_scale_output
+        else (M_padded, k_blocks)
+    )
+    scales = x.new_empty(scale_shape, dtype=torch.float8_e8m0fnu)
+    return q_data, scales
+
+
 # =============================================================================
 # Public Guarded Dispatch Entrypoints
 # =============================================================================
@@ -692,6 +865,59 @@ def moe_unpermute_combine(
         scatter_indices,
         top_k=top_k,
         top_scores=top_scores,
+    )
+
+
+def moe_permute_rht_quantize_mxfp8(
+    x: torch.Tensor,
+    gather_indices: torch.Tensor,
+    *,
+    rht_matrix: Optional[torch.Tensor] = None,
+    top_scores: Optional[torch.Tensor] = None,
+    padded_group_end_offsets: Optional[torch.Tensor] = None,
+    top_k: int = 1,
+    scaling_mode: str | ScaleCalculationMode = "rceil",
+    blocked_scale_output: bool = True,
+    round_rht_to_bf16: bool = False,
+    zero_slack_tail: bool = False,
+    kernel_preference: KernelPreference = KernelPreference.AUTO,
+    require_coop_cutlass: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass fused MoE token gather, optional router score scaling,
+    ``16x16`` Tensor Core Random Hadamard Transform (``warp.MmaF16BF16Op``),
+    and ``cuda.coop.cutlass`` sub-warp ``1x32`` MXFP8 quantization + blocked
+    E8M0 scale packing across SM80-SM121+ GPUs.
+    """
+    mode_str, _ = _normalize_scaling_mode(scaling_mode)
+    rht = get_default_rht_matrix(x.device) if rht_matrix is None else rht_matrix
+    if _should_use_coop(
+        x.device,
+        kernel_preference,
+        require_coop=require_coop_cutlass,
+    ):
+        return _coop_moe_permute_rht_quantize_mxfp8_op(
+            x,
+            gather_indices,
+            rht,
+            top_scores=top_scores,
+            padded_group_end_offsets=padded_group_end_offsets,
+            top_k=top_k,
+            scaling_mode=mode_str,
+            blocked_scale_output=blocked_scale_output,
+            round_rht_to_bf16=round_rht_to_bf16,
+            zero_slack_tail=zero_slack_tail,
+        )
+    return torch_moe_permute_rht_quantize_mxfp8(
+        x,
+        gather_indices,
+        rht_matrix=rht,
+        top_scores=top_scores,
+        padded_group_end_offsets=padded_group_end_offsets,
+        top_k=top_k,
+        scaling_mode=mode_str,
+        blocked_scale_output=blocked_scale_output,
+        round_rht_to_bf16=round_rht_to_bf16,
+        zero_slack_tail=zero_slack_tail,
     )
 
 
@@ -1116,6 +1342,209 @@ def moe_route_and_pad(
     return padded_x, meta
 
 
+class _MoEPermuteRhtQuantizeMXFP8Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        gather_indices: torch.Tensor,
+        scatter_indices: torch.Tensor,
+        rht_matrix: torch.Tensor,
+        padded_group_end_offsets: Optional[torch.Tensor],
+        top_scores: Optional[torch.Tensor],
+        top_k: int,
+        scaling_mode_str: str,
+        blocked_scale_output: bool,
+        round_rht_to_bf16: bool,
+        zero_slack_tail: bool,
+        kernel_preference: KernelPreference,
+    ) -> MXTensor:
+        q_data, scales = moe_permute_rht_quantize_mxfp8(
+            x,
+            gather_indices,
+            rht_matrix=rht_matrix,
+            top_scores=top_scores,
+            padded_group_end_offsets=padded_group_end_offsets,
+            top_k=top_k,
+            scaling_mode=scaling_mode_str,
+            blocked_scale_output=blocked_scale_output,
+            round_rht_to_bf16=round_rht_to_bf16,
+            zero_slack_tail=zero_slack_tail,
+            kernel_preference=kernel_preference,
+        )
+        ctx.has_scores = top_scores is not None
+        ctx.top_k = top_k
+        ctx.kernel_preference = kernel_preference
+        if top_scores is not None:
+            ctx.save_for_backward(x, scatter_indices, rht_matrix, top_scores)
+        else:
+            ctx.save_for_backward(scatter_indices, rht_matrix)
+
+        return MXTensor.from_qdata_and_scales(
+            q_data,
+            scales,
+            orig_dtype=x.dtype,
+            block_size=32,
+            kernel_preference=kernel_preference,
+            is_swizzled_scales=blocked_scale_output,
+        )
+
+    @staticmethod
+    def backward(ctx, grad_padded):
+        if isinstance(grad_padded, MXTensor):
+            grad_padded = grad_padded.dequantize(grad_padded.orig_dtype)
+
+        top_k = ctx.top_k
+        pref = ctx.kernel_preference
+        need_x_grad = ctx.needs_input_grad[0]
+        need_s_grad = ctx.has_scores and ctx.needs_input_grad[5]
+
+        if ctx.has_scores:
+            x, scatter_indices, rht_matrix, top_scores = ctx.saved_tensors
+        else:
+            scatter_indices, rht_matrix = ctx.saved_tensors
+
+        # Inverse orthogonal Hadamard transform along 16-channel blocks: grad @ R^T
+        M_pad, K = grad_padded.shape
+        grad_unrotated = (
+            (
+                grad_padded.reshape(-1, 16).to(torch.float32)
+                @ rht_matrix.to(torch.float32).t()
+            )
+            .reshape(M_pad, K)
+            .to(grad_padded.dtype)
+        )
+
+        grad_x = None
+        grad_scores = None
+        if ctx.has_scores:
+            if need_s_grad:
+                if _should_use_coop(grad_unrotated.device, pref):
+                    gx, gs = _coop_moe_unpermute_combine_scores_bwd_op(
+                        grad_unrotated,
+                        x,
+                        scatter_indices,
+                        top_scores,
+                        top_k=top_k,
+                    )
+                else:
+                    gx, gs = torch_moe_unpermute_combine_scores_bwd(
+                        grad_unrotated,
+                        x,
+                        scatter_indices,
+                        top_scores,
+                        top_k=top_k,
+                    )
+                if need_x_grad:
+                    grad_x = gx
+                grad_scores = gs.view_as(top_scores)
+            elif need_x_grad:
+                grad_x = moe_unpermute_combine(
+                    grad_unrotated,
+                    scatter_indices,
+                    top_k=top_k,
+                    top_scores=top_scores,
+                    kernel_preference=pref,
+                )
+        else:
+            if need_x_grad:
+                grad_x = moe_unpermute_combine(
+                    grad_unrotated,
+                    scatter_indices,
+                    top_k=top_k,
+                    top_scores=None,
+                    kernel_preference=pref,
+                )
+
+        return (
+            grad_x,
+            None,
+            None,
+            None,
+            None,
+            grad_scores,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def moe_route_rht_and_quantize_mxfp8(
+    x: torch.Tensor,
+    selected_experts_indices: torch.Tensor,
+    num_experts: int,
+    *,
+    rht_matrix: Optional[torch.Tensor] = None,
+    top_scores: Optional[torch.Tensor] = None,
+    alignment: int = 128,
+    min_expert_size: int = 0,
+    scaling_mode: str | ScaleCalculationMode = ScaleCalculationMode.RCEIL,
+    blocked_scale_output: bool = True,
+    round_rht_to_bf16: bool = False,
+    zero_slack_tail: bool = False,
+    kernel_preference: KernelPreference = KernelPreference.AUTO,
+) -> tuple[MXTensor, MoERoutingMetadata]:
+    """Differentiable MoE routing + Tensor Core ``16x16`` Hadamard RHT + MXFP8 quantization.
+
+    Fuses token gather, router score scaling, alignment zero-padding, ``16x16``
+    Tensor Core Hadamard rotation, and ``cuda.coop.cutlass`` sub-warp ``1x32``
+    MXFP8 quantization into a single kernel pass.
+    """
+    if x.ndim != 2:
+        raise ValueError(f"x must be 2D (num_tokens, K), got {x.shape}")
+    top_k = selected_experts_indices.numel() // max(1, x.shape[0])
+    if x.shape[0] == 0:
+        top_k = (
+            selected_experts_indices.shape[-1]
+            if selected_experts_indices.ndim == 2
+            else 1
+        )
+    mode_str, _ = _normalize_scaling_mode(scaling_mode)
+    rht = get_default_rht_matrix(x.device) if rht_matrix is None else rht_matrix
+
+    with torch.no_grad():
+        (
+            gather_indices,
+            scatter_indices,
+            counts,
+            padded_starts,
+            padded_ends,
+        ) = moe_route_indices(
+            selected_experts_indices,
+            num_experts=num_experts,
+            alignment=alignment,
+            min_expert_size=min_expert_size,
+            kernel_preference=kernel_preference,
+        )
+
+    mx_out = _MoEPermuteRhtQuantizeMXFP8Fn.apply(
+        x,
+        gather_indices,
+        scatter_indices,
+        rht,
+        padded_ends,
+        top_scores,
+        int(top_k),
+        mode_str,
+        blocked_scale_output,
+        round_rht_to_bf16,
+        zero_slack_tail,
+        kernel_preference,
+    )
+    meta = MoERoutingMetadata(
+        gather_indices=gather_indices,
+        scatter_indices=scatter_indices,
+        num_tokens_per_expert=counts,
+        padded_group_start_offsets=padded_starts,
+        padded_group_end_offsets=padded_ends,
+        top_k=int(top_k),
+    )
+    return mx_out, meta
+
+
 def moe_unpermute_and_combine(
     padded_expert_out: torch.Tensor,
     routing_metadata: MoERoutingMetadata,
@@ -1137,15 +1566,19 @@ def moe_unpermute_and_combine(
 
 __all__ = [
     "MoERoutingMetadata",
+    "get_default_rht_matrix",
     "moe_permute_pad",
     "moe_permute_quantize_mxfp8",
+    "moe_permute_rht_quantize_mxfp8",
     "moe_route_and_pad",
     "moe_route_and_quantize_mxfp8",
     "moe_route_indices",
+    "moe_route_rht_and_quantize_mxfp8",
     "moe_unpermute_and_combine",
     "moe_unpermute_combine",
     "torch_moe_permute_pad",
     "torch_moe_permute_quantize_mxfp8",
+    "torch_moe_permute_rht_quantize_mxfp8",
     "torch_moe_route_indices",
     "torch_moe_unpermute_combine",
     "torch_moe_unpermute_combine_scores_bwd",
