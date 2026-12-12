@@ -10,7 +10,21 @@ import importlib.util
 
 import torch
 
-from torchao.utils import is_cuda_version_at_least, is_sm_at_least_100
+from torchao.utils import is_cuda_version_at_least
+
+
+def _is_tcgen05_sm() -> bool:
+    """True iff the active CUDA GPU supports ``tcgen05`` UMMA and Tensor Memory (SM 10.x / 11.x).
+
+    Consumer/workstation Blackwell (SM 12.0 / 12.1) satisfies ``>= (10, 0)``
+    numerically, but lacks ``tcgen05`` UMMA and ``TMEM`` instructions.
+    """
+    return (
+        torch.cuda.is_available()
+        and bool(torch.version.cuda)
+        and torch.cuda.get_device_capability()[0] in (10, 11)
+    )
+
 
 # Import name -> pip package name for the required runtime packages.
 _CUTEDSL_RUNTIME_PACKAGES = {
@@ -44,12 +58,12 @@ def _cutedsl_runtime_available() -> bool:
 def cutedsl_nvfp4_kernels_available() -> bool:
     """True iff the CuteDSL NVFP4 RHT kernels can run here.
 
-    Requires a Blackwell (SM 10.x) GPU, CUDA 12.8+, and the cuda-python +
-    nvidia-cutlass-dsl + apache-tvm-ffi runtime packages.
+    Requires a Blackwell/Rubin ``tcgen05`` (SM 10.x) GPU, CUDA 12.8+, and the
+    cuda-python + nvidia-cutlass-dsl + apache-tvm-ffi runtime packages.
     """
     return (
         torch.cuda.is_available()
-        and is_sm_at_least_100()
+        and _is_tcgen05_sm()
         and is_cuda_version_at_least(12, 8)
         and _cutedsl_runtime_available()
     )
@@ -57,8 +71,8 @@ def cutedsl_nvfp4_kernels_available() -> bool:
 
 # Full requirement list, for user-facing error messages.
 CUTEDSL_NVFP4_REQUIREMENTS = (
-    "a Blackwell (SM100) GPU, CUDA 12.8+, and the cuda-python, nvidia-cutlass-dsl, "
-    "and apache-tvm-ffi packages"
+    "a datacenter Blackwell/Rubin (SM 10.x) GPU with tcgen05 TMEM, CUDA 12.8+, "
+    "and the cuda-python, nvidia-cutlass-dsl, and apache-tvm-ffi packages"
 )
 
 
@@ -68,8 +82,11 @@ def cutedsl_nvfp4_unavailable_reason() -> str:
     reasons = []
     if not torch.cuda.is_available():
         reasons.append("no CUDA device")
-    elif not is_sm_at_least_100():
-        reasons.append("requires a Blackwell (SM 10.x) GPU")
+    elif not _is_tcgen05_sm():
+        cap = torch.cuda.get_device_capability()
+        reasons.append(
+            f"requires a datacenter Blackwell/Rubin (SM 10.x) GPU with tcgen05 TMEM, found SM{cap[0]}{cap[1]}"
+        )
     if not is_cuda_version_at_least(12, 8):
         reasons.append("requires CUDA 12.8+")
     missing = _missing_cutedsl_runtime_packages()
