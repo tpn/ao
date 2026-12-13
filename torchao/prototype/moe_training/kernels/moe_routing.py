@@ -130,13 +130,16 @@ def torch_moe_route_indices(
     max_len = ((R + num_experts * eff_extra + alignment - 1) // alignment) * alignment
 
     flat_i64 = flat.to(torch.int64)
-    counts = torch.zeros((num_experts,), dtype=torch.int32, device=flat.device)
+    valid = (flat_i64 >= 0) & (flat_i64 < num_experts)
+    safe_keys = torch.where(valid, flat_i64, num_experts)
+    counts_ext = torch.zeros((num_experts + 1,), dtype=torch.int32, device=flat.device)
     ones = torch.ones((R,), dtype=torch.int32, device=flat.device)
-    counts.scatter_add_(0, flat_i64, ones)
+    counts_ext.scatter_add_(0, safe_keys, ones)
+    counts = counts_ext[:num_experts]
 
-    sorted_pos = torch.argsort(flat, stable=True).to(torch.int32)
-    unpadded_ends = torch.cumsum(counts, dim=0, dtype=torch.int32)
-    unpadded_starts = unpadded_ends - counts
+    sorted_pos = torch.argsort(safe_keys, stable=True).to(torch.int32)
+    unpadded_ends = torch.cumsum(counts_ext, dim=0, dtype=torch.int32)
+    unpadded_starts = unpadded_ends - counts_ext
 
     eff = torch.clamp_min(counts, min_expert_size)
     padded_sizes = ((eff + alignment - 1) // alignment) * alignment
@@ -144,17 +147,24 @@ def torch_moe_route_indices(
     padded_starts = padded_ends - padded_sizes
 
     sorted_pos_i64 = sorted_pos.to(torch.int64)
-    sorted_experts = flat_i64[sorted_pos_i64]
+    sorted_keys = safe_keys[sorted_pos_i64]
+    valid_sorted = sorted_keys < num_experts
+    clamped_experts = torch.clamp(sorted_keys, max=num_experts - 1)
     intra_rank = (
         torch.arange(R, dtype=torch.int32, device=flat.device)
-        - unpadded_starts[sorted_experts]
+        - unpadded_starts[sorted_keys]
     )
-    dst_for_sorted = padded_starts[sorted_experts] + intra_rank
+    dst_for_sorted = torch.where(
+        valid_sorted,
+        padded_starts[clamped_experts] + intra_rank,
+        max_len,
+    )
 
-    gather_indices = torch.full((max_len,), -1, dtype=torch.int32, device=flat.device)
-    gather_indices[dst_for_sorted.to(torch.int64)] = sorted_pos
+    gather_ext = torch.full((max_len + 1,), -1, dtype=torch.int32, device=flat.device)
+    gather_ext[dst_for_sorted.to(torch.int64)] = sorted_pos
+    gather_indices = gather_ext[:max_len]
     scatter_indices = torch.empty((R,), dtype=torch.int32, device=flat.device)
-    scatter_indices[sorted_pos_i64] = dst_for_sorted
+    scatter_indices[sorted_pos_i64] = torch.where(valid_sorted, dst_for_sorted, -1)
 
     return gather_indices, scatter_indices, counts, padded_starts, padded_ends
 

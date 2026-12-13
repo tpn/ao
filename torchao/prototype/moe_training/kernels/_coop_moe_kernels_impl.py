@@ -38,6 +38,9 @@ _COMPILE_OPTS_BASE = "--enable-tvm-ffi --divmod-semantics=python"
 _SINGLE_CTA_MAX_ITEMS = 4096
 _MULTI_TILE_ITEMS = 2048
 _MAX_COOP_EXPERTS = 256
+_HAS_HISTOGRAM_COMPOSITE = hasattr(coop, "histogram_init") and hasattr(
+    coop, "histogram_composite"
+)
 
 
 def _get_compile_opts(device_index: int, *, require_tcgen05: bool = False) -> str:
@@ -123,11 +126,12 @@ def _compile_single_cta_route(
     is_int64: bool,
     num_experts: int,
     items_per_thread: int,
+    use_hist_composite: bool = True,
 ):
     compile_opts = _get_compile_opts(device_index)
     KEY_DTYPE = Int64 if is_int64 else Int32
-    R_BITS = max(1, (num_experts - 1).bit_length())
-    # For 8-bit digits (129..256 experts), BlockRadixRank allocates 516 B/thread
+    R_BITS = min(8, max(1, num_experts.bit_length()))
+    # For 8-bit digits (128..256 experts), BlockRadixRank allocates 516 B/thread
     # of counters; BLOCK=128 keeps static SMEM ~69 KB (<99 KB across SM80-SM120).
     BLOCK = 128 if R_BITS >= 8 else 256
     BINS = num_experts + 1
@@ -140,6 +144,7 @@ def _compile_single_cta_route(
     class SharedMem:
         padded_starts: cute.struct.MemRange[Int32, 256]
         digit_prefixes: cute.struct.MemRange[Int32, 256]
+        fallback_counts: cute.struct.MemRange[Int32, 257]
 
     @cute.kernel
     def _kernel(
@@ -161,7 +166,10 @@ def _compile_single_cta_route(
         shared = smem.allocate(SharedMem)
         s_starts = shared.padded_starts.get_tensor(cute.make_layout(256))
         s_prefix = shared.digit_prefixes.get_tensor(cute.make_layout(256))
-        s_counts = coop.histogram_init(block, bins=BINS)
+        if cutlass.const_expr(use_hist_composite):
+            s_counts = coop.histogram_init(block, bins=BINS)
+        else:
+            s_counts = shared.fallback_counts.get_tensor(cute.make_layout(257))
 
         # Pre-fill gather_indices with -1 across the CTA
         idx = tid
@@ -169,7 +177,9 @@ def _compile_single_cta_route(
             gather_indices[idx] = Int32(-1)
             idx = idx + Int32(BLOCK)
 
-        # 1. Load tile once with sentinel oob_default = num_experts
+        # 1. Load tile once with sentinel oob_default = num_experts, and clamp any
+        # out-of-range expert ID (< 0 or >= num_experts) to sentinel bin num_experts
+        # so coop.histogram never indexes outside [0, BINS).
         raw = coop.load(
             block,
             expert_ids.iterator,
@@ -177,18 +187,38 @@ def _compile_single_cta_route(
             valid_items=total_items,
             oob_default=num_experts,
         )
-        hist_keys = (
-            coop.ThreadData.from_fn(items_per_thread, lambda i: raw[i], dtype=Int32)
-            if cutlass.const_expr(is_int64)
-            else raw
+        hist_keys = coop.ThreadData.from_fn(
+            items_per_thread,
+            lambda i: cutlass.select_(
+                (raw[i] >= KEY_DTYPE(0)) & (raw[i] < KEY_DTYPE(num_experts)),
+                Int32(raw[i]),
+                Int32(num_experts),
+            ),
+            dtype=Int32,
         )
 
         # 2. Accumulate into shared histogram with sentinel bin `num_experts` for partial tiles
-        coop.histogram_composite(block, hist_keys, s_counts)
-        for bi in cutlass.range_constexpr(BINS_PER_THREAD):
-            bin_idx = tid + Int32(bi * BLOCK)
-            if bin_idx < Int32(num_experts):
-                counts_out[bin_idx] = s_counts[bin_idx]
+        if cutlass.const_expr(use_hist_composite):
+            coop.histogram_composite(block, hist_keys, s_counts)
+            for bi in cutlass.range_constexpr(BINS_PER_THREAD):
+                bin_idx = tid + Int32(bi * BLOCK)
+                if bin_idx < Int32(num_experts):
+                    counts_out[bin_idx] = s_counts[bin_idx]
+        else:
+            tile_c = coop.histogram(
+                block,
+                hist_keys,
+                bins=BINS,
+                bins_per_thread=BINS_PER_THREAD,
+                temp_storage=scratch,
+            )
+            for bi in cutlass.range_constexpr(BINS_PER_THREAD):
+                bin_idx = tid + Int32(bi * BLOCK)
+                if bin_idx < Int32(BINS):
+                    s_counts[bin_idx] = tile_c[bi]
+                if bin_idx < Int32(num_experts):
+                    counts_out[bin_idx] = tile_c[bi]
+            block.sync()
 
         # 3. Compute tile-aligned group start/end offsets via coop.exclusive_sum
         if cutlass.const_expr(num_experts <= BLOCK):
@@ -250,14 +280,32 @@ def _compile_single_cta_route(
         block.sync()
 
         # 5. Write gather_indices (padded -> routed) and scatter_indices (routed -> padded)
+        # When num_experts == 256 (8-bit radix), MAX_DIGIT == 255 is shared with sentinel 256,
+        # so subtract prior sentinel count from expert-255 intra-ranks to keep slots contiguous.
+        if cutlass.const_expr(num_experts == 256):
+            sent_flags = coop.ThreadData.from_fn(
+                items_per_thread,
+                lambda i: cutlass.select_(
+                    hist_keys[i] == Int32(num_experts), Int32(1), Int32(0)
+                ),
+                dtype=Int32,
+            )
+            sent_before = coop.exclusive_sum(block, sent_flags, temp_storage=scratch)
         base_pos = tid * Int32(items_per_thread)
         for i in cutlass.range_constexpr(items_per_thread):
             pos = base_pos + Int32(i)
             if pos < total_items:
-                e = rank_keys[i]
-                dst = s_starts[e] + (ranks[i] - s_prefix[e])
-                gather_indices[dst] = pos
-                scatter_indices[pos] = dst
+                if hist_keys[i] < Int32(num_experts):
+                    e = rank_keys[i]
+                    intra = ranks[i] - s_prefix[e]
+                    if cutlass.const_expr(num_experts == 256):
+                        if e == Int32(MAX_DIGIT):
+                            intra = intra - sent_before[i]
+                    dst = s_starts[e] + intra
+                    gather_indices[dst] = pos
+                    scatter_indices[pos] = dst
+                else:
+                    scatter_indices[pos] = Int32(-1)
 
     @cute.jit
     def _launch(
@@ -311,7 +359,7 @@ def _compile_multi_cta_route(
 ):
     compile_opts = _get_compile_opts(device_index)
     KEY_DTYPE = Int64 if is_int64 else Int32
-    R_BITS = max(1, (num_experts - 1).bit_length())
+    R_BITS = min(8, max(1, num_experts.bit_length()))
     RANK_BLOCK = 128 if R_BITS >= 8 else 256
     ITEMS = _MULTI_TILE_ITEMS // RANK_BLOCK
     TILE = RANK_BLOCK * ITEMS  # 2048
@@ -370,10 +418,14 @@ def _compile_multi_cta_route(
             valid_items=valid,
             oob_default=num_experts,
         )
-        hist_keys = (
-            coop.ThreadData.from_fn(ITEMS, lambda i: raw[i], dtype=Int32)
-            if cutlass.const_expr(is_int64)
-            else raw
+        hist_keys = coop.ThreadData.from_fn(
+            ITEMS,
+            lambda i: cutlass.select_(
+                (raw[i] >= KEY_DTYPE(0)) & (raw[i] < KEY_DTYPE(num_experts)),
+                Int32(raw[i]),
+                Int32(num_experts),
+            ),
+            dtype=Int32,
         )
 
         counts = coop.histogram(
@@ -411,13 +463,30 @@ def _compile_multi_cta_route(
                 s_prefix[d_idx] = prefix_td[pi]
         block.sync()
 
+        if cutlass.const_expr(num_experts == 256):
+            sent_flags = coop.ThreadData.from_fn(
+                ITEMS,
+                lambda i: cutlass.select_(
+                    hist_keys[i] == Int32(num_experts), Int32(1), Int32(0)
+                ),
+                dtype=Int32,
+            )
+            sent_before = coop.exclusive_sum(block, sent_flags, temp_storage=scratch)
         base_pos = tile_offset + tid * Int32(ITEMS)
         for i in cutlass.range_constexpr(ITEMS):
             pos = base_pos + Int32(i)
             if pos < total_items:
-                e = rank_keys[i]
-                intra_ranks[pos] = ranks[i] - s_prefix[e]
-                expert_i32_cache[pos] = e
+                if hist_keys[i] < Int32(num_experts):
+                    e = rank_keys[i]
+                    intra = ranks[i] - s_prefix[e]
+                    if cutlass.const_expr(num_experts == 256):
+                        if e == Int32(MAX_DIGIT):
+                            intra = intra - sent_before[i]
+                    intra_ranks[pos] = intra
+                    expert_i32_cache[pos] = e
+                else:
+                    intra_ranks[pos] = Int32(-1)
+                    expert_i32_cache[pos] = Int32(-1)
 
     @cute.struct
     class ScanShared:
@@ -514,9 +583,12 @@ def _compile_multi_cta_route(
             pos = base_pos + Int32(i)
             if pos < total_items:
                 e = expert_i32_cache[pos]
-                dst = s_base[e] + intra_ranks[pos]
-                gather_indices[dst] = pos
-                scatter_indices[pos] = dst
+                if e >= Int32(0):
+                    dst = s_base[e] + intra_ranks[pos]
+                    gather_indices[dst] = pos
+                    scatter_indices[pos] = dst
+                else:
+                    scatter_indices[pos] = Int32(-1)
 
     @cute.jit
     def _launch_multi(
@@ -643,12 +715,18 @@ def _coop_moe_route_indices_impl(
     stream = cuda.CUstream(int(torch.cuda.current_stream(device).cuda_stream))
     is_i64 = flat.dtype == torch.int64
 
-    r_bits = max(1, (num_experts - 1).bit_length())
+    r_bits = min(8, max(1, num_experts.bit_length()))
     single_cta_max = 2048 if r_bits >= 8 else _SINGLE_CTA_MAX_ITEMS
     if R <= single_cta_max:
         block = 128 if r_bits >= 8 else 256
         items = 4 if R <= 4 * block else (8 if R <= 8 * block else 16)
-        fn = _compile_single_cta_route(dev_idx, is_i64, num_experts, items)
+        fn = _compile_single_cta_route(
+            dev_idx,
+            is_i64,
+            num_experts,
+            items,
+            bool(_HAS_HISTOGRAM_COMPOSITE),
+        )
         fn(
             flat,
             gather_indices,
@@ -2387,8 +2465,16 @@ def _coop_moe_permute_rht_quantize_mxfp8_impl(
         raise ValueError(
             f"rht_matrix must be (16, 16) bfloat16, got {rht_matrix.shape} {rht_matrix.dtype}"
         )
+    if rht_matrix.device != x.device:
+        raise ValueError(
+            f"rht_matrix device ({rht_matrix.device}) must match x device ({x.device})"
+        )
     if gather_indices.ndim != 1 or gather_indices.dtype != torch.int32:
         raise ValueError("gather_indices must be a 1D int32 tensor")
+    if gather_indices.device != x.device:
+        raise ValueError(
+            f"gather_indices device ({gather_indices.device}) must match x device ({x.device})"
+        )
     if top_k <= 0:
         raise ValueError(f"top_k must be >= 1, got {top_k}")
     mode = scaling_mode.lower()

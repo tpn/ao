@@ -820,3 +820,86 @@ def test_moe_route_rht_and_quantize_mxfp8_autograd_and_compile():
     qd, sc_o, cnt = compiled_rht_route(x_base, ids, s_base)
     assert qd.shape[1] == D and int(cnt.sum().item()) == T * K
     assert sc_o.dtype == torch.float8_e8m0fnu
+
+
+@_SKIP_IF_NO_COOP
+def test_coop_010_histogram_fallback_sentinel_safety_and_rht_device_check(monkeypatch):
+    """Verify PyPI 0.1.0 (_HAS_HISTOGRAM_COMPOSITE=False) single-CTA routing parity,
+    out-of-range (-1) sentinel safety across single-CTA and multi-CTA, and RHT
+    device-consistency validation.
+    """
+    from torchao.prototype.moe_training.kernels import _coop_moe_kernels_impl as impl
+
+    orig_has_hc = bool(impl._HAS_HISTOGRAM_COMPOSITE)
+    with monkeypatch.context() as mp:
+        mp.setattr(impl, "_HAS_HISTOGRAM_COMPOSITE", False)
+        for num_tokens, num_experts, top_k in ((64, 8, 2), (128, 256, 4)):
+            torch.manual_seed(300 + num_experts)
+            ids = torch.randint(
+                0, num_experts, (num_tokens, top_k), device="cuda", dtype=torch.int32
+            )
+            g_coop, s_coop, c_coop, ps_coop, pe_coop = moe_route_indices(
+                ids, num_experts=num_experts, alignment=128, require_coop_cutlass=True
+            )
+            g_ref, s_ref, c_ref, ps_ref, pe_ref = moe_route_indices(
+                ids,
+                num_experts=num_experts,
+                alignment=128,
+                kernel_preference=KernelPreference.EMULATED,
+            )
+            assert torch.equal(g_coop, g_ref)
+            assert torch.equal(s_coop, s_ref)
+            assert torch.equal(c_coop, c_ref)
+            assert torch.equal(ps_coop, ps_ref)
+            assert torch.equal(pe_coop, pe_ref)
+
+    # Out-of-range (-1 and >= num_experts) sentinels across both 16 and 256 experts
+    # (including valid tokens routed to expert 255) across single-CTA (both composite
+    # and 0.1.0 fallback) and multi-CTA.
+    for use_hc in (False, True):
+        if use_hc and not orig_has_hc:
+            continue
+        monkeypatch.setattr(impl, "_HAS_HISTOGRAM_COMPOSITE", use_hc)
+        for num_experts in (16, 256):
+            for num_tokens in (64, 2400):
+                torch.manual_seed(700 + num_experts + num_tokens)
+                ids_sent = torch.randint(
+                    0, num_experts, (num_tokens, 2), device="cuda", dtype=torch.int32
+                )
+                ids_sent[1, 0] = num_experts - 1  # Ensure real max expert (e.g. 255) is present
+                ids_sent.view(-1)[::17] = -1
+                ids_sent.view(-1)[3::29] = num_experts + 5
+                g_s, sc_s, cnt_s, ps_s, pe_s = moe_route_indices(
+                    ids_sent,
+                    num_experts=num_experts,
+                    alignment=32,
+                    require_coop_cutlass=True,
+                )
+                g_r, sc_r, cnt_r, ps_r, pe_r = moe_route_indices(
+                    ids_sent,
+                    num_experts=num_experts,
+                    alignment=32,
+                    kernel_preference=KernelPreference.EMULATED,
+                )
+                assert torch.equal(g_s, g_r)
+                assert torch.equal(sc_s, sc_r)
+                assert torch.equal(cnt_s, cnt_r)
+                assert torch.equal(ps_s, ps_r)
+                assert torch.equal(pe_s, pe_r)
+
+    # Mismatched CPU rht_matrix raises a clear ValueError before launch.
+    x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    g_ok, _, _, _, pe_ok = moe_route_indices(
+        torch.randint(0, 4, (32, 1), device="cuda", dtype=torch.int32),
+        num_experts=4,
+        alignment=32,
+    )
+    rht_cpu = get_default_rht_matrix("cpu")
+    with pytest.raises(ValueError, match="rht_matrix device"):
+        moe_permute_rht_quantize_mxfp8(
+            x,
+            g_ok,
+            rht_matrix=rht_cpu,
+            padded_group_end_offsets=pe_ok,
+            require_coop_cutlass=True,
+        )
