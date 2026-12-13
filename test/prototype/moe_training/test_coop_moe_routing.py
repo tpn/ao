@@ -925,6 +925,39 @@ def test_tcgen05_rht_outlier_quantize_mxfp8_and_fake_tensor():
         assert fov.shape == (8, 8) and fov.dtype == torch.float32
         assert foi.shape == (8, 8) and foi.dtype == torch.int32
 
+        # Near-limit int32 flat index capacity succeeds; >= 2^31 elements raises ValueError.
+        fx_ok = torch.empty(65536, 32736, device="cuda", dtype=torch.bfloat16)
+        _, _, _, foi_ok = (
+            torch.ops.torchao.coop_tcgen05_rht_outlier_quantize_mxfp8.default(
+                fx_ok, frht, 8, "rceil", True
+            )
+        )
+        assert foi_ok.dtype == torch.int32
+
+        fx_huge = torch.empty(65536, 32768, device="cuda", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="int32"):
+            torch.ops.torchao.coop_tcgen05_rht_outlier_quantize_mxfp8.default(
+                fx_huge, frht, 8, "rceil", True
+            )
+        with pytest.raises(ValueError, match="int32"):
+            tcgen05_rht_outlier_quantize_mxfp8(
+                fx_huge,
+                rht_matrix=frht,
+                kernel_preference=KernelPreference.EMULATED,
+            )
+
+        frht_cpu = torch.empty(16, 16, device="cpu", dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="rht_matrix device"):
+            torch.ops.torchao.coop_tcgen05_rht_outlier_quantize_mxfp8.default(
+                fx, frht_cpu, 8, "rceil", True
+            )
+        with pytest.raises(ValueError, match="rht_matrix device"):
+            tcgen05_rht_outlier_quantize_mxfp8(
+                fx,
+                rht_matrix=frht_cpu,
+                kernel_preference=KernelPreference.EMULATED,
+            )
+
     torch.manual_seed(2027)
     M, K, k_out = 256, 128, 8
     x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)

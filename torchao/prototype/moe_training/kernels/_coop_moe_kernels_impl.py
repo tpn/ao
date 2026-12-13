@@ -2887,6 +2887,11 @@ def _coop_tcgen05_rht_outlier_quantize_mxfp8_impl(
         raise ValueError(
             f"tcgen05_rht_outlier_quantize_mxfp8 requires M % 128 == 0 and K % 32 == 0, got ({M}, {K})"
         )
+    if int(M) * int(K) > 2**31 - 1:
+        raise ValueError(
+            f"tcgen05_rht_outlier_quantize_mxfp8 stores int32 flat outlier indices "
+            f"and requires M * K <= 2**31 - 1, got M={M}, K={K} ({int(M) * int(K)} elements)"
+        )
     if not (1 <= outliers_per_tile <= 128):
         raise ValueError(
             f"outliers_per_tile must be in [1, 128], got {outliers_per_tile}"
@@ -2894,6 +2899,10 @@ def _coop_tcgen05_rht_outlier_quantize_mxfp8_impl(
     if rht_matrix.shape != (16, 16) or rht_matrix.dtype != torch.bfloat16:
         raise ValueError(
             f"rht_matrix must be (16, 16) bfloat16, got {rht_matrix.shape} {rht_matrix.dtype}"
+        )
+    if rht_matrix.device != x.device:
+        raise ValueError(
+            f"rht_matrix device ({rht_matrix.device}) must match x device ({x.device})"
         )
     mode = scaling_mode.lower()
     if mode not in ("rceil", "floor"):
